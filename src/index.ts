@@ -24,6 +24,8 @@ import { recentTool } from "./tools/recent.js";
 import { linkEvidenceTool } from "./tools/link_evidence.js";
 import { updateTool } from "./tools/update.js";
 import { deleteTool } from "./tools/delete.js";
+import { statsTool } from "./tools/stats.js";
+import { runExport, runImport } from "./cli.js";
 import type { ToolContext, ToolDef } from "./tools/types.js";
 
 const TOOLS: ToolDef[] = [
@@ -33,6 +35,7 @@ const TOOLS: ToolDef[] = [
   linkEvidenceTool,
   updateTool,
   deleteTool,
+  statsTool,
 ];
 
 async function main(): Promise<void> {
@@ -40,6 +43,19 @@ async function main(): Promise<void> {
   const store = new MemoryStore(dbPath);
   const ctx: ToolContext = { store };
   console.error(`[mcp-recall] using database at ${dbPath}`);
+
+  // CLI subcommands (export/import) run instead of the MCP server.
+  const sub = process.argv[2];
+  if (sub === "export") {
+    await runExport(store);
+    store.close();
+    return;
+  }
+  if (sub === "import") {
+    await runImport(store);
+    store.close();
+    return;
+  }
 
   const server = new McpServer({ name: "mcp-recall", version: "0.1.0" });
 

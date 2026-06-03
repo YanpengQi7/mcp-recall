@@ -60,6 +60,32 @@ export class MemoryStore {
         embedding float[${EMBEDDING_DIM}] distance_metric=cosine
       );
     `);
+
+    // Full-text index for keyword/hybrid search. Standalone FTS5 table whose
+    // rowid mirrors memory_entries.id; kept in sync manually on write paths.
+    this.db.exec(`
+      CREATE VIRTUAL TABLE IF NOT EXISTS memory_fts USING fts5(title, body);
+    `);
+
+    // Backfill FTS for databases created before this index existed.
+    const ftsCount = (
+      this.db.prepare(`SELECT count(*) AS n FROM memory_fts`).get() as { n: number }
+    ).n;
+    const entryCount = (
+      this.db.prepare(`SELECT count(*) AS n FROM memory_entries`).get() as { n: number }
+    ).n;
+    if (ftsCount === 0 && entryCount > 0) {
+      const rows = this.db
+        .prepare(`SELECT id, title, body FROM memory_entries`)
+        .all() as Array<{ id: number; title: string; body: string }>;
+      const stmt = this.db.prepare(
+        `INSERT INTO memory_fts (rowid, title, body) VALUES (?, ?, ?)`
+      );
+      const tx = this.db.transaction(() => {
+        for (const r of rows) stmt.run(r.id, r.title, r.body);
+      });
+      tx();
+    }
   }
 
   /** Insert an entry and its embedding atomically; returns the new row id. */
@@ -86,6 +112,9 @@ export class MemoryStore {
       this.db
         .prepare(`INSERT INTO memory_vec (entry_id, embedding) VALUES (?, ?)`)
         .run(BigInt(id), vecToBlob(embedding));
+      this.db
+        .prepare(`INSERT INTO memory_fts (rowid, title, body) VALUES (?, ?, ?)`)
+        .run(id, entry.title, entry.body);
       return id;
     });
     return tx();
@@ -194,24 +223,92 @@ export class MemoryStore {
           .run(BigInt(id), vecToBlob(embedding));
       }
 
+      // Keep the FTS index in sync when searchable text changed.
+      if (fields.title !== undefined || fields.body !== undefined) {
+        const updated = this.getById(id)!;
+        this.db.prepare(`DELETE FROM memory_fts WHERE rowid = ?`).run(id);
+        this.db
+          .prepare(`INSERT INTO memory_fts (rowid, title, body) VALUES (?, ?, ?)`)
+          .run(id, updated.title, updated.body);
+      }
+
       return this.getById(id);
     });
     return tx();
   }
 
-  /** Delete an entry and its vector. Returns true if a row was removed. */
+  /** Delete an entry and its vector + FTS rows. Returns true if a row was removed. */
   delete(id: number): boolean {
     const tx = this.db.transaction(() => {
       this.db.prepare(`DELETE FROM memory_vec WHERE entry_id = ?`).run(id);
+      this.db.prepare(`DELETE FROM memory_fts WHERE rowid = ?`).run(id);
       const info = this.db.prepare(`DELETE FROM memory_entries WHERE id = ?`).run(id);
       return info.changes > 0;
     });
     return tx();
   }
 
+  /** Keyword search via FTS5. Returns ids ranked best-first (lower bm25 = better). */
+  ftsSearch(query: string, limit: number): Array<{ id: number; rank: number }> {
+    const match = buildFtsQuery(query);
+    if (!match) return [];
+    try {
+      return this.db
+        .prepare(
+          `SELECT rowid AS id, bm25(memory_fts) AS rank
+             FROM memory_fts
+            WHERE memory_fts MATCH ?
+            ORDER BY rank
+            LIMIT ?`
+        )
+        .all(match, limit) as Array<{ id: number; rank: number }>;
+    } catch {
+      // Malformed FTS expression — degrade gracefully to no keyword hits.
+      return [];
+    }
+  }
+
+  stats(): {
+    total: number;
+    by_kind: Array<{ kind: string; count: number }>;
+    earliest: number | null;
+    latest: number | null;
+  } {
+    const total = (
+      this.db.prepare(`SELECT count(*) AS n FROM memory_entries`).get() as { n: number }
+    ).n;
+    const by_kind = this.db
+      .prepare(
+        `SELECT kind, count(*) AS count FROM memory_entries GROUP BY kind ORDER BY count DESC, kind`
+      )
+      .all() as Array<{ kind: string; count: number }>;
+    const range = this.db
+      .prepare(`SELECT min(created_at) AS earliest, max(created_at) AS latest FROM memory_entries`)
+      .get() as { earliest: number | null; latest: number | null };
+    return { total, by_kind, earliest: range.earliest, latest: range.latest };
+  }
+
+  /** All entries oldest-first, for export. */
+  allEntries(): MemoryRow[] {
+    const rows = this.db
+      .prepare(`SELECT * FROM memory_entries ORDER BY created_at ASC, id ASC`)
+      .all() as RawRow[];
+    return rows.map(hydrate);
+  }
+
   close(): void {
     this.db.close();
   }
+}
+
+/** Turn a free-text query into a safe FTS5 MATCH expression (OR of quoted terms). */
+function buildFtsQuery(query: string): string | null {
+  const terms = query
+    .toLowerCase()
+    .split(/[^a-z0-9_]+/i)
+    .filter((t) => t.length > 1)
+    .map((t) => `"${t.replace(/"/g, '""')}"`);
+  return terms.length > 0 ? terms.join(" OR ") : null;
 }
 
 interface RawRow {

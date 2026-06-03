@@ -9,6 +9,7 @@ import { recentTool } from "./tools/recent.js";
 import { linkEvidenceTool } from "./tools/link_evidence.js";
 import { updateTool } from "./tools/update.js";
 import { deleteTool } from "./tools/delete.js";
+import { statsTool } from "./tools/stats.js";
 import type { ToolContext } from "./tools/types.js";
 
 function payload(result: { content: Array<{ text: string }> }): any {
@@ -119,6 +120,51 @@ async function main() {
   }
   if (!deleteAgainErrored) {
     throw new Error("deleting a missing id should error");
+  }
+
+  console.error("9) hybrid search finds exact keyword (OOMKilled)");
+  const kw = payload(await searchTool.handler({ query: "OOMKilled", k: 3 }, ctx));
+  console.error("   ->", kw.results.map((r: any) => `${r.id}[${r.matched}]`));
+  const oomHit = kw.results.find((r: any) => r.id === rec1.id);
+  if (!oomHit || !oomHit.matched.includes("keyword")) {
+    throw new Error("hybrid search did not match the exact keyword via FTS");
+  }
+
+  console.error("10) dedup guard refuses a near-duplicate");
+  const dup = payload(
+    await recordTool.handler(
+      {
+        kind: "incident",
+        title: "Service OOM during overnight low-traffic window",
+        structured: {
+          symptom: "Pods OOMKilled around 3am despite minimal request volume.",
+          root_cause: "Cache TTL misconfig caused unbounded growth, not load.",
+          fix: "Bound cache size; pre-deploy load tests now also warm the cache.",
+        },
+      },
+      ctx
+    )
+  );
+  console.error("   ->", dup.recorded, dup.reason);
+  if (dup.recorded !== false || dup.reason !== "near_duplicate" || dup.similar_entry.id !== rec1.id) {
+    throw new Error("dedup guard did not fire on a near-duplicate");
+  }
+  const forced = payload(
+    await recordTool.handler(
+      { kind: "incident", title: "Service OOM during overnight low-traffic window", body: "dup", force: true },
+      ctx
+    )
+  );
+  if (forced.recorded !== true) {
+    throw new Error("force:true should record despite duplicate");
+  }
+  await deleteTool.handler({ id: forced.id }, ctx); // clean up the forced dup
+
+  console.error("11) stats");
+  const stats = payload(await statsTool.handler({}, ctx));
+  console.error("   ->", JSON.stringify({ total: stats.total, by_kind: stats.by_kind }));
+  if (stats.total !== 1 || !stats.by_kind.some((b: any) => b.kind === "incident")) {
+    throw new Error(`stats wrong: expected 1 entry, got ${stats.total}`);
   }
 
   store.close();

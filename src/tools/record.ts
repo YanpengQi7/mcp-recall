@@ -3,6 +3,9 @@ import { embed } from "../embeddings.js";
 import { bodyFromStructured } from "./structured.js";
 import { ok, type ToolDef } from "./types.js";
 
+// Cosine distance below this means "essentially the same memory" (~0.92+ similarity).
+const DEDUP_DISTANCE = 0.08;
+
 const DESCRIPTION = `Records a memory entry for later semantic recall.
 
 **CRITICAL — Before calling this tool, the assistant MUST:**
@@ -45,6 +48,12 @@ export const recordTool: ToolDef = {
       .describe(
         'Optional structured fields, e.g. {symptom, root_cause, fix} for an incident. If provided and `body` is omitted, the body is built from these as markdown headers.'
       ),
+    force: z
+      .boolean()
+      .optional()
+      .describe(
+        "Skip the near-duplicate guard and record anyway. By default, if a very similar entry already exists, this tool refuses and suggests updating it instead."
+      ),
   },
   async handler(args, { store }) {
     const kind: string = args.kind;
@@ -52,6 +61,7 @@ export const recordTool: ToolDef = {
     const tags: string[] = args.tags ?? [];
     const evidence_urls: string[] = args.evidence_urls ?? [];
     const structured: Record<string, unknown> | undefined = args.structured;
+    const force: boolean = args.force ?? false;
 
     let body: string = args.body ?? "";
     if (!body && structured && Object.keys(structured).length > 0) {
@@ -61,13 +71,34 @@ export const recordTool: ToolDef = {
       throw new Error("`body` is required (or provide `structured` to generate it).");
     }
 
-    const created_at = Math.floor(Date.now() / 1000);
     const embedding = await embed(`${title}\n\n${body}`);
+
+    // Near-duplicate guard: if a very similar memory already exists, don't bloat
+    // the store — surface it so the caller can `update` it instead (or `force`).
+    if (!force) {
+      const nearest = store.knn(embedding, 1)[0];
+      if (nearest && nearest.distance <= DEDUP_DISTANCE) {
+        return ok({
+          recorded: false,
+          reason: "near_duplicate",
+          similar_entry: {
+            id: nearest.row.id,
+            kind: nearest.row.kind,
+            title: nearest.row.title,
+            distance: Number(nearest.distance.toFixed(4)),
+          },
+          suggestion:
+            "A very similar entry already exists. Consider calling `update` on it, or re-call `record` with force:true to store a separate entry.",
+        });
+      }
+    }
+
+    const created_at = Math.floor(Date.now() / 1000);
     const id = store.insert(
       { kind, title, body, tags, evidence_urls, created_at },
       embedding
     );
 
-    return ok({ id, kind, title, tags, evidence_urls, created_at });
+    return ok({ recorded: true, id, kind, title, tags, evidence_urls, created_at });
   },
 };

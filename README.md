@@ -16,7 +16,7 @@ Everything runs on your machine. No API keys, no accounts, no data leaving the b
 
 LLM coding assistants are stateless across sessions. You solve a gnarly OOM at 3am, and three months later you (or your assistant) start from zero on the same class of bug. `mcp-recall` gives the assistant a small, deliberate long-term memory it can write to and search — so hard-won lessons compound instead of evaporating.
 
-It's intentionally **small**: 6 tools (`record`, `search`, `recent`, `link_evidence`, `update`, `delete`), 1 table + 1 vector index, no web UI. It does one thing.
+It's intentionally **small**: 7 tools (`record`, `search`, `recent`, `link_evidence`, `update`, `delete`, `stats`), 1 table + a vector index + a full-text index, no web UI. It does one thing.
 
 ## What you can store
 
@@ -38,17 +38,20 @@ It's intentionally **small**: 6 tools (`record`, `search`, `recent`, `link_evide
 ```
 record(...)  ──►  SQLite (memory_entries)
                        │
-                       ├─ embed(title + body)  ── all-MiniLM-L6-v2 (local, 384-dim)
+                       ├─ embed(title + body) ── all-MiniLM-L6-v2 (local, 384-dim) ──► sqlite-vec (memory_vec)
                        │
-                       └─►  sqlite-vec (memory_vec, cosine KNN)
+                       └─ title + body ──────────────────────────────────────────────► FTS5 (memory_fts)
 
-search(query) ──► embed(query) ──► KNN top k×3 ──► recency-decay rerank ──► top k
+search(query) ──► vector KNN  ┐
+                              ├─ Reciprocal Rank Fusion ──► recency-decay ──► top k
+                  FTS5 (BM25) ┘
 ```
 
 - **Embeddings**: `Xenova/all-MiniLM-L6-v2` via [`@xenova/transformers`](https://github.com/xenova/transformers.js) — runs locally, 384-dim, L2-normalized. ~25MB downloaded once to a local cache, then fully offline.
 - **Vector search**: [`sqlite-vec`](https://github.com/asg017/sqlite-vec) `vec0` virtual table with cosine distance.
-- **Recency-aware ranking**: results are re-scored as
-  `score = (1 − cosine_distance) − 0.05 × months_since_created`, clamped at 0 — so stale notes fade unless they're a strong match.
+- **Hybrid retrieval**: each query runs both a vector KNN and a full-text BM25 search (SQLite FTS5), fused with [Reciprocal Rank Fusion](https://plg.uwaterloo.ca/~gvcormac/cormacksigir09-rrf.pdf). This catches both fuzzy intent (*"why did it OOM at night"*) and exact-term recall (*"the note that mentioned `OOMKilled`"*). Each result reports which method matched it (`semantic`, `keyword`, or `semantic+keyword`).
+- **Recency-aware ranking**: the fused score is multiplied by `max(0, 1 − 0.05 × months_since_created)`, so stale notes fade unless they're a strong match.
+- **Dedup guard**: `record` refuses to store a near-duplicate (cosine distance ≤ 0.08) and points you at the existing entry instead — pass `force: true` to override.
 
 ## Install
 
@@ -114,12 +117,13 @@ It's a single SQLite file — back it up, sync it, or inspect it with any SQLite
 
 ## The tools
 
-### `record(kind, title, body?, tags?, evidence_urls?, structured?)`
+### `record(kind, title, body?, tags?, evidence_urls?, structured?, force?)`
 Writes a memory entry and indexes it for recall.
 
 - `kind` — free-text category (see table above).
 - `body` — markdown. Optional **only** if `structured` is supplied.
 - `structured` — a dict (e.g. `{ symptom, root_cause, fix }`). If `body` is omitted, it's generated from these as markdown headers (`## Symptom`, `## Root cause`, `## Fix`).
+- `force` — by default a near-duplicate is refused (with a pointer to the existing entry); set `force: true` to store anyway.
 
 > [!IMPORTANT]
 > **Privacy by construction.** The tool's instructions direct the assistant to rewrite content into *pattern-level* language before recording — stripping customer IDs, PII, internal hostnames/IPs, secrets, and other specifics, while preserving the generalizable lesson — and to confirm the rewritten version with you first.
@@ -142,6 +146,21 @@ Revises an entry in place — only the fields you pass change. If `title` or `bo
 ### `delete(id)`
 Permanently removes an entry and its embedding. Use for wrong/obsolete notes; prefer `update` if you only want to revise.
 
+### `stats()`
+Returns total entry count, a breakdown by `kind`, and the oldest/newest timestamps (epoch + ISO). Handy for getting a sense of the store before searching.
+
+## Sync between machines
+
+The store is a single SQLite file, so the simplest sync is to copy/symlink `memory.db` (e.g. into a synced folder via `RECALL_DB_PATH`). For a portable, mergeable format there are also CLI subcommands that export/import **JSON Lines** (embeddings are recomputed on import, so files stay small):
+
+```bash
+# on machine A
+RECALL_DB_PATH=~/.local/share/mcp-recall/memory.db node dist/index.js export > memories.jsonl
+
+# on machine B (imports/appends into its store)
+RECALL_DB_PATH=~/.local/share/mcp-recall/memory.db node dist/index.js import < memories.jsonl
+```
+
 ## Data model
 
 ```sql
@@ -162,6 +181,9 @@ CREATE VIRTUAL TABLE memory_vec USING vec0(
   entry_id INTEGER PRIMARY KEY,
   embedding float[384] distance_metric=cosine
 );
+
+-- FTS5 full-text index (rowid mirrors memory_entries.id), kept in sync on writes
+CREATE VIRTUAL TABLE memory_fts USING fts5(title, body);
 ```
 
 ## Development
@@ -175,9 +197,10 @@ npm test          # build + end-to-end smoke check against a temp DB
 ```
 mcp-recall/
 ├── src/
-│   ├── index.ts            # MCP server: stdio transport + tool registration
-│   ├── db.ts               # SQLite + sqlite-vec store
+│   ├── index.ts            # MCP server + export/import CLI subcommands
+│   ├── db.ts               # SQLite + sqlite-vec + FTS5 store
 │   ├── embeddings.ts       # local all-MiniLM-L6-v2 embeddings
+│   ├── cli.ts              # JSONL export / import
 │   ├── smoke.ts            # standalone end-to-end test
 │   └── tools/
 │       ├── types.ts
@@ -187,7 +210,8 @@ mcp-recall/
 │       ├── recent.ts
 │       ├── link_evidence.ts
 │       ├── update.ts
-│       └── delete.ts
+│       ├── delete.ts
+│       └── stats.ts
 └── dist/                   # build output
 ```
 
