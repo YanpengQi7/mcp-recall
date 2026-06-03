@@ -95,7 +95,27 @@ Or with the CLI:
 claude mcp add recall -- node /absolute/path/to/mcp-recall/dist/index.js
 ```
 
-Restart Claude Code; you should see the `record`, `search`, `recent`, and `link_evidence` tools available.
+Restart Claude Code; you should see the `record`, `search`, `recent`, `link_evidence`, `update`, `delete`, and `stats` tools available.
+
+### First-run sanity check (in Claude Code)
+
+After restarting, paste these one at a time into a Claude Code session to confirm every tool works end-to-end. The **first** message triggers the one-time model download (~25MB), so give it a few seconds.
+
+1. **record** — *"Record a tip titled 'vec0 needs BigInt primary keys' with body 'sqlite-vec rejects plain JS numbers as PK binds; pass BigInt(id).'"*
+   → Claude shows a de-identified version, you confirm, and it returns `recorded: true` with an id.
+2. **dedup guard** — repeat the same request.
+   → it should come back `recorded: false`, `reason: near_duplicate`, pointing at the entry from step 1.
+3. **search (semantic)** — *"Search my memory for how to fix a sqlite-vec insert error."*
+   → the BigInt tip ranks first.
+4. **search (exact keyword)** — *"Search recall for the note mentioning BigInt."*
+   → same entry, with `matched: semantic+keyword`.
+5. **recent** — *"Show my most recent recall entries."*
+6. **link_evidence** — *"Attach https://github.com/asg017/sqlite-vec to that entry."*
+7. **update** — *"Update that entry's body to add: only INSERT is picky; DELETE accepts plain numbers."*
+8. **stats** — *"What's in my recall memory right now?"* → totals + per-kind breakdown.
+9. **delete** — *"Delete that test entry."* (cleanup)
+
+If all nine behave, the server is healthy. You can also run the offline equivalent any time with `npm test`.
 
 ### Database location
 
