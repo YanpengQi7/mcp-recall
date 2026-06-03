@@ -1,0 +1,187 @@
+/**
+ * SQLite storage + sqlite-vec vector index.
+ *
+ * Two tables:
+ *   - memory_entries: the durable records (plain table)
+ *   - memory_vec:     a vec0 virtual table holding one 384-dim embedding per entry,
+ *                     configured with cosine distance so KNN `distance` is cosine distance.
+ */
+import { homedir } from "node:os";
+import { mkdirSync } from "node:fs";
+import { dirname, join } from "node:path";
+import Database from "better-sqlite3";
+import * as sqliteVec from "sqlite-vec";
+import { EMBEDDING_DIM } from "./embeddings.js";
+
+export interface MemoryRow {
+  id: number;
+  kind: string;
+  title: string;
+  body: string;
+  tags: string[];
+  evidence_urls: string[];
+  created_at: number;
+}
+
+export function defaultDbPath(): string {
+  if (process.env.RECALL_DB_PATH) return process.env.RECALL_DB_PATH;
+  return join(homedir(), ".local", "share", "mcp-recall", "memory.db");
+}
+
+export class MemoryStore {
+  readonly db: Database.Database;
+
+  constructor(dbPath: string = defaultDbPath()) {
+    mkdirSync(dirname(dbPath), { recursive: true });
+    this.db = new Database(dbPath);
+    this.db.pragma("journal_mode = WAL");
+    sqliteVec.load(this.db);
+    this.migrate();
+  }
+
+  private migrate(): void {
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS memory_entries (
+        id            INTEGER PRIMARY KEY AUTOINCREMENT,
+        kind          TEXT NOT NULL,
+        title         TEXT NOT NULL,
+        body          TEXT NOT NULL,
+        tags          TEXT NOT NULL DEFAULT '[]',
+        evidence_urls TEXT NOT NULL DEFAULT '[]',
+        created_at    INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_kind    ON memory_entries(kind);
+      CREATE INDEX IF NOT EXISTS idx_created ON memory_entries(created_at);
+    `);
+
+    this.db.exec(`
+      CREATE VIRTUAL TABLE IF NOT EXISTS memory_vec USING vec0(
+        entry_id INTEGER PRIMARY KEY,
+        embedding float[${EMBEDDING_DIM}] distance_metric=cosine
+      );
+    `);
+  }
+
+  /** Insert an entry and its embedding atomically; returns the new row id. */
+  insert(
+    entry: Omit<MemoryRow, "id">,
+    embedding: Float32Array
+  ): number {
+    const tx = this.db.transaction(() => {
+      const info = this.db
+        .prepare(
+          `INSERT INTO memory_entries (kind, title, body, tags, evidence_urls, created_at)
+           VALUES (@kind, @title, @body, @tags, @evidence_urls, @created_at)`
+        )
+        .run({
+          kind: entry.kind,
+          title: entry.title,
+          body: entry.body,
+          tags: JSON.stringify(entry.tags),
+          evidence_urls: JSON.stringify(entry.evidence_urls),
+          created_at: entry.created_at,
+        });
+      const id = Number(info.lastInsertRowid);
+      // sqlite-vec's vec0 requires the primary key bound as a BigInt.
+      this.db
+        .prepare(`INSERT INTO memory_vec (entry_id, embedding) VALUES (?, ?)`)
+        .run(BigInt(id), vecToBlob(embedding));
+      return id;
+    });
+    return tx();
+  }
+
+  getById(id: number): MemoryRow | null {
+    const row = this.db
+      .prepare(`SELECT * FROM memory_entries WHERE id = ?`)
+      .get(id) as RawRow | undefined;
+    return row ? hydrate(row) : null;
+  }
+
+  recent(k: number, kindFilter?: string): MemoryRow[] {
+    const rows = (
+      kindFilter
+        ? this.db
+            .prepare(
+              `SELECT * FROM memory_entries WHERE kind = ? ORDER BY created_at DESC LIMIT ?`
+            )
+            .all(kindFilter, k)
+        : this.db
+            .prepare(`SELECT * FROM memory_entries ORDER BY created_at DESC LIMIT ?`)
+            .all(k)
+    ) as RawRow[];
+    return rows.map(hydrate);
+  }
+
+  /** KNN over the vector index. Returns candidate rows joined with cosine distance. */
+  knn(
+    embedding: Float32Array,
+    limit: number
+  ): Array<{ row: MemoryRow; distance: number }> {
+    const matches = this.db
+      .prepare(
+        `SELECT entry_id, distance
+           FROM memory_vec
+          WHERE embedding MATCH ?
+            AND k = ?
+          ORDER BY distance`
+      )
+      .all(vecToBlob(embedding), limit) as Array<{
+      entry_id: number;
+      distance: number;
+    }>;
+
+    const results: Array<{ row: MemoryRow; distance: number }> = [];
+    for (const m of matches) {
+      const row = this.getById(m.entry_id);
+      if (row) results.push({ row, distance: m.distance });
+    }
+    return results;
+  }
+
+  updateEvidenceUrls(id: number, urls: string[]): void {
+    this.db
+      .prepare(`UPDATE memory_entries SET evidence_urls = ? WHERE id = ?`)
+      .run(JSON.stringify(urls), id);
+  }
+
+  close(): void {
+    this.db.close();
+  }
+}
+
+interface RawRow {
+  id: number;
+  kind: string;
+  title: string;
+  body: string;
+  tags: string;
+  evidence_urls: string;
+  created_at: number;
+}
+
+function hydrate(row: RawRow): MemoryRow {
+  return {
+    id: row.id,
+    kind: row.kind,
+    title: row.title,
+    body: row.body,
+    tags: safeJsonArray(row.tags),
+    evidence_urls: safeJsonArray(row.evidence_urls),
+    created_at: row.created_at,
+  };
+}
+
+function safeJsonArray(s: string): string[] {
+  try {
+    const v = JSON.parse(s);
+    return Array.isArray(v) ? v.map(String) : [];
+  } catch {
+    return [];
+  }
+}
+
+/** sqlite-vec accepts a raw little-endian float32 blob for vector columns. */
+function vecToBlob(v: Float32Array): Buffer {
+  return Buffer.from(v.buffer, v.byteOffset, v.byteLength);
+}

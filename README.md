@@ -1,0 +1,191 @@
+# mcp-recall
+
+A **local-first structured memory** for Claude Code, exposed over [MCP](https://modelcontextprotocol.io).
+
+Store the things you'd otherwise forget — incidents you've handled, code you've read, architecture decisions you've made, bugs that bit you, notes from a paper — into a local SQLite database, and let Claude pull them back out by **semantic search** the next time they're relevant.
+
+It closes a simple loop:
+
+> **investigate → respond → remember** … and next time, **recall**.
+
+Everything runs on your machine. No API keys, no accounts, no data leaving the box. Embeddings are computed locally; the only network access is a one-time model download on first run.
+
+---
+
+## Why
+
+LLM coding assistants are stateless across sessions. You solve a gnarly OOM at 3am, and three months later you (or your assistant) start from zero on the same class of bug. `mcp-recall` gives the assistant a small, deliberate long-term memory it can write to and search — so hard-won lessons compound instead of evaporating.
+
+It's intentionally **small**: 4 tools, 1 table + 1 vector index, no web UI. It does one thing.
+
+## What you can store
+
+`kind` is **free text** — invent your own categories. These eight are good defaults:
+
+| `kind`     | Use it for |
+|------------|------------|
+| `incident` | On-call: symptom / root cause / fix |
+| `runbook`  | Step-by-step operational procedures |
+| `learning` | Structured notes from reading code, papers, or a new framework |
+| `decision` | Architecture choices, selection tradeoffs, ADR summaries |
+| `debug`    | A weird bug's reproduction path and the lesson |
+| `tip`      | CI/CD gotchas, env-config footguns, day-to-day dev tricks |
+| `note`     | Anything that doesn't fit a box |
+| `meeting`  | Key decisions and follow-ups from a discussion |
+
+## How it works
+
+```
+record(...)  ──►  SQLite (memory_entries)
+                       │
+                       ├─ embed(title + body)  ── all-MiniLM-L6-v2 (local, 384-dim)
+                       │
+                       └─►  sqlite-vec (memory_vec, cosine KNN)
+
+search(query) ──► embed(query) ──► KNN top k×3 ──► recency-decay rerank ──► top k
+```
+
+- **Embeddings**: `Xenova/all-MiniLM-L6-v2` via [`@xenova/transformers`](https://github.com/xenova/transformers.js) — runs locally, 384-dim, L2-normalized. ~25MB downloaded once to a local cache, then fully offline.
+- **Vector search**: [`sqlite-vec`](https://github.com/asg017/sqlite-vec) `vec0` virtual table with cosine distance.
+- **Recency-aware ranking**: results are re-scored as
+  `score = (1 − cosine_distance) − 0.05 × months_since_created`, clamped at 0 — so stale notes fade unless they're a strong match.
+
+## Install
+
+Requires **Node 20+**.
+
+```bash
+git clone <this-repo> mcp-recall
+cd mcp-recall
+npm install
+npm run build
+```
+
+The native modules (`better-sqlite3`, `sqlite-vec`) build/download automatically during `npm install`.
+
+### Verify it works
+
+```bash
+npm run smoke      # exercises record / search / recent / link_evidence end-to-end
+```
+
+The first run downloads the embedding model (one time).
+
+## Configure Claude Code
+
+Add it to your MCP config (`~/.claude.json`, or your project's `.mcp.json`):
+
+```json
+{
+  "mcpServers": {
+    "recall": {
+      "command": "node",
+      "args": ["/absolute/path/to/mcp-recall/dist/index.js"]
+    }
+  }
+}
+```
+
+Or with the CLI:
+
+```bash
+claude mcp add recall -- node /absolute/path/to/mcp-recall/dist/index.js
+```
+
+Restart Claude Code; you should see the `record`, `search`, `recent`, and `link_evidence` tools available.
+
+### Database location
+
+Defaults to `~/.local/share/mcp-recall/memory.db`. Override with the `RECALL_DB_PATH` environment variable:
+
+```json
+{
+  "mcpServers": {
+    "recall": {
+      "command": "node",
+      "args": ["/absolute/path/to/mcp-recall/dist/index.js"],
+      "env": { "RECALL_DB_PATH": "/Users/me/notes/recall.db" }
+    }
+  }
+}
+```
+
+It's a single SQLite file — back it up, sync it, or inspect it with any SQLite client.
+
+## The tools
+
+### `record(kind, title, body?, tags?, evidence_urls?, structured?)`
+Writes a memory entry and indexes it for recall.
+
+- `kind` — free-text category (see table above).
+- `body` — markdown. Optional **only** if `structured` is supplied.
+- `structured` — a dict (e.g. `{ symptom, root_cause, fix }`). If `body` is omitted, it's generated from these as markdown headers (`## Symptom`, `## Root cause`, `## Fix`).
+
+> [!IMPORTANT]
+> **Privacy by construction.** The tool's instructions direct the assistant to rewrite content into *pattern-level* language before recording — stripping customer IDs, PII, internal hostnames/IPs, secrets, and other specifics, while preserving the generalizable lesson — and to confirm the rewritten version with you first.
+>
+> - Raw: `shopper-api-prod-us-west-2 OOM at 3am, customer abc123 lost order`
+> - Recorded: `Service OOM during overnight low-traffic window — root cause was cache TTL misconfig, not load. Lesson: pre-deploy load tests should also warm cache.`
+
+### `search(query, k=5, kind_filter?, tags_filter?)`
+Semantic search with recency-decay reranking. Returns `{ id, kind, title, snippet, score, created_at, tags }`. `tags_filter` matches entries containing **all** the given tags.
+
+### `recent(k=10, kind_filter?)`
+Most recent entries, newest first — for "what was that thing I jotted down the other day?"
+
+### `link_evidence(entry_id, url)`
+Attaches an evidence URL (PR, dashboard, doc, ticket) to an existing entry. Idempotent.
+
+## Data model
+
+```sql
+CREATE TABLE memory_entries (
+  id            INTEGER PRIMARY KEY AUTOINCREMENT,
+  kind          TEXT NOT NULL,             -- free text, no CHECK constraint
+  title         TEXT NOT NULL,
+  body          TEXT NOT NULL,             -- markdown
+  tags          TEXT NOT NULL DEFAULT '[]',          -- JSON array
+  evidence_urls TEXT NOT NULL DEFAULT '[]',          -- JSON array
+  created_at    INTEGER NOT NULL           -- unix epoch seconds
+);
+CREATE INDEX idx_kind    ON memory_entries(kind);
+CREATE INDEX idx_created ON memory_entries(created_at);
+
+-- sqlite-vec virtual table, cosine distance
+CREATE VIRTUAL TABLE memory_vec USING vec0(
+  entry_id INTEGER PRIMARY KEY,
+  embedding float[384] distance_metric=cosine
+);
+```
+
+## Development
+
+```bash
+npm run build     # compile TypeScript -> dist/
+npm run dev       # tsc --watch
+npm run smoke     # end-to-end check against a temp DB
+```
+
+```
+mcp-recall/
+├── src/
+│   ├── index.ts            # MCP server: stdio transport + tool registration
+│   ├── db.ts               # SQLite + sqlite-vec store
+│   ├── embeddings.ts       # local all-MiniLM-L6-v2 embeddings
+│   ├── smoke.ts            # standalone end-to-end test
+│   └── tools/
+│       ├── types.ts
+│       ├── record.ts
+│       ├── search.ts
+│       ├── recent.ts
+│       └── link_evidence.ts
+└── dist/                   # build output
+```
+
+## Tech stack
+
+TypeScript (ESM, strict) · [`@modelcontextprotocol/sdk`](https://github.com/modelcontextprotocol/typescript-sdk) (stdio) · [`better-sqlite3`](https://github.com/WiseLibs/better-sqlite3) · [`sqlite-vec`](https://github.com/asg017/sqlite-vec) · [`@xenova/transformers`](https://github.com/xenova/transformers.js)
+
+## License
+
+MIT
