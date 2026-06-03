@@ -16,7 +16,7 @@ Everything runs on your machine. No API keys, no accounts, no data leaving the b
 
 LLM coding assistants are stateless across sessions. You solve a gnarly OOM at 3am, and three months later you (or your assistant) start from zero on the same class of bug. `mcp-recall` gives the assistant a small, deliberate long-term memory it can write to and search — so hard-won lessons compound instead of evaporating.
 
-It's intentionally **small**: 4 tools, 1 table + 1 vector index, no web UI. It does one thing.
+It's intentionally **small**: 6 tools (`record`, `search`, `recent`, `link_evidence`, `update`, `delete`), 1 table + 1 vector index, no web UI. It does one thing.
 
 ## What you can store
 
@@ -136,6 +136,12 @@ Most recent entries, newest first — for "what was that thing I jotted down the
 ### `link_evidence(entry_id, url)`
 Attaches an evidence URL (PR, dashboard, doc, ticket) to an existing entry. Idempotent.
 
+### `update(id, kind?, title?, body?, tags?, evidence_urls?, structured?)`
+Revises an entry in place — only the fields you pass change. If `title` or `body` changes, the embedding is recomputed so search stays accurate. Same de-identification discipline as `record`.
+
+### `delete(id)`
+Permanently removes an entry and its embedding. Use for wrong/obsolete notes; prefer `update` if you only want to revise.
+
 ## Data model
 
 ```sql
@@ -163,7 +169,7 @@ CREATE VIRTUAL TABLE memory_vec USING vec0(
 ```bash
 npm run build     # compile TypeScript -> dist/
 npm run dev       # tsc --watch
-npm run smoke     # end-to-end check against a temp DB
+npm test          # build + end-to-end smoke check against a temp DB
 ```
 
 ```
@@ -175,10 +181,13 @@ mcp-recall/
 │   ├── smoke.ts            # standalone end-to-end test
 │   └── tools/
 │       ├── types.ts
+│       ├── structured.ts   # structured-dict -> markdown body helper
 │       ├── record.ts
 │       ├── search.ts
 │       ├── recent.ts
-│       └── link_evidence.ts
+│       ├── link_evidence.ts
+│       ├── update.ts
+│       └── delete.ts
 └── dist/                   # build output
 ```
 

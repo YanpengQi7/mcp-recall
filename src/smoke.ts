@@ -7,6 +7,8 @@ import { recordTool } from "./tools/record.js";
 import { searchTool } from "./tools/search.js";
 import { recentTool } from "./tools/recent.js";
 import { linkEvidenceTool } from "./tools/link_evidence.js";
+import { updateTool } from "./tools/update.js";
+import { deleteTool } from "./tools/delete.js";
 import type { ToolContext } from "./tools/types.js";
 
 function payload(result: { content: Array<{ text: string }> }): any {
@@ -75,6 +77,48 @@ async function main() {
   console.error("   ->", link1, link2);
   if (link1.added !== true || link2.added !== false) {
     throw new Error("link_evidence idempotency broken");
+  }
+
+  console.error("7) update (revise body, re-embed)");
+  const upd = payload(
+    await updateTool.handler(
+      {
+        id: rec2.id,
+        title: "Chose SQLite (+sqlite-vec) over Postgres for local-first tool",
+        body: "Single-file portability and zero external deps beat concurrency for a one-user tool; sqlite-vec gives in-process vector search without a separate service.",
+        tags: ["architecture", "decision"],
+      },
+      ctx
+    )
+  );
+  console.error("   ->", upd.updated, "reembedded:", upd.reembedded);
+  if (!upd.updated || upd.reembedded !== true) {
+    throw new Error("update did not re-embed on body change");
+  }
+  const afterUpd = payload(
+    await searchTool.handler({ query: "in-process vector search single file portability", k: 2 }, ctx)
+  );
+  if (!afterUpd.results.some((r: any) => r.id === rec2.id)) {
+    throw new Error("updated entry not findable by its new content");
+  }
+
+  console.error("8) delete (no orphan vector)");
+  const del = payload(await deleteTool.handler({ id: rec2.id }, ctx));
+  console.error("   ->", del);
+  const vecCount = store.db
+    .prepare(`SELECT count(*) AS n FROM memory_vec WHERE entry_id = ?`)
+    .get(rec2.id) as { n: number };
+  if (del.deleted !== true || vecCount.n !== 0) {
+    throw new Error("delete left an orphan vector or failed");
+  }
+  let deleteAgainErrored = false;
+  try {
+    await deleteTool.handler({ id: rec2.id }, ctx);
+  } catch {
+    deleteAgainErrored = true;
+  }
+  if (!deleteAgainErrored) {
+    throw new Error("deleting a missing id should error");
   }
 
   store.close();

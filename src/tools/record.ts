@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { embed } from "../embeddings.js";
+import { bodyFromStructured } from "./structured.js";
 import { ok, type ToolDef } from "./types.js";
 
 const DESCRIPTION = `Records a memory entry for later semantic recall.
@@ -12,19 +13,6 @@ const DESCRIPTION = `Records a memory entry for later semantic recall.
 Example transformation:
 - Raw: "shopper-api-prod-us-west-2 OOM at 3am, customer abc123 lost order"
 - Recorded: "Service OOM during overnight low-traffic window — root cause was cache TTL misconfig, not load. Lesson: pre-deploy load tests should also warm cache."`;
-
-/** "root_cause" -> "Root cause" */
-function humanize(key: string): string {
-  const s = key.replace(/[_-]+/g, " ").trim().toLowerCase();
-  return s.charAt(0).toUpperCase() + s.slice(1);
-}
-
-function bodyFromStructured(structured: Record<string, unknown>): string {
-  return Object.entries(structured)
-    .filter(([, v]) => v !== undefined && v !== null && String(v).trim() !== "")
-    .map(([k, v]) => `## ${humanize(k)}\n${String(v).trim()}`)
-    .join("\n\n");
-}
 
 export const recordTool: ToolDef = {
   name: "record",

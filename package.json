@@ -15,7 +15,8 @@
     "build": "tsc",
     "start": "node dist/index.js",
     "dev": "tsc --watch",
-    "smoke": "node dist/smoke.js"
+    "smoke": "node dist/smoke.js",
+    "test": "npm run build && rm -f \"${TMPDIR:-/tmp}/mcp-recall-test.db\"* && RECALL_DB_PATH=\"${TMPDIR:-/tmp}/mcp-recall-test.db\" node dist/smoke.js"
   },
   "engines": {
     "node": ">=20"

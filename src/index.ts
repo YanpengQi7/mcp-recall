@@ -22,9 +22,18 @@ import { recordTool } from "./tools/record.js";
 import { searchTool } from "./tools/search.js";
 import { recentTool } from "./tools/recent.js";
 import { linkEvidenceTool } from "./tools/link_evidence.js";
+import { updateTool } from "./tools/update.js";
+import { deleteTool } from "./tools/delete.js";
 import type { ToolContext, ToolDef } from "./tools/types.js";
 
-const TOOLS: ToolDef[] = [recordTool, searchTool, recentTool, linkEvidenceTool];
+const TOOLS: ToolDef[] = [
+  recordTool,
+  searchTool,
+  recentTool,
+  linkEvidenceTool,
+  updateTool,
+  deleteTool,
+];
 
 async function main(): Promise<void> {
   const dbPath = defaultDbPath();

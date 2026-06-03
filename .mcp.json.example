@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "recall": {
+      "command": "node",
+      "args": ["/absolute/path/to/mcp-recall/dist/index.js"],
+      "env": {
+        "RECALL_DB_PATH": "/Users/me/.local/share/mcp-recall/memory.db"
+      }
+    }
+  }
+}

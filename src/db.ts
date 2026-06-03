@@ -145,6 +145,70 @@ export class MemoryStore {
       .run(JSON.stringify(urls), id);
   }
 
+  /**
+   * Update an existing entry's fields. Only provided columns change. When a new
+   * embedding is supplied (because title/body changed), the vector row is replaced.
+   * Returns the updated row, or null if no entry with that id exists.
+   */
+  update(
+    id: number,
+    fields: Partial<Pick<MemoryRow, "kind" | "title" | "body" | "tags" | "evidence_urls">>,
+    embedding?: Float32Array
+  ): MemoryRow | null {
+    const tx = this.db.transaction(() => {
+      const existing = this.getById(id);
+      if (!existing) return null;
+
+      const sets: string[] = [];
+      const params: Record<string, unknown> = { id };
+      if (fields.kind !== undefined) {
+        sets.push("kind = @kind");
+        params.kind = fields.kind;
+      }
+      if (fields.title !== undefined) {
+        sets.push("title = @title");
+        params.title = fields.title;
+      }
+      if (fields.body !== undefined) {
+        sets.push("body = @body");
+        params.body = fields.body;
+      }
+      if (fields.tags !== undefined) {
+        sets.push("tags = @tags");
+        params.tags = JSON.stringify(fields.tags);
+      }
+      if (fields.evidence_urls !== undefined) {
+        sets.push("evidence_urls = @evidence_urls");
+        params.evidence_urls = JSON.stringify(fields.evidence_urls);
+      }
+      if (sets.length > 0) {
+        this.db
+          .prepare(`UPDATE memory_entries SET ${sets.join(", ")} WHERE id = @id`)
+          .run(params);
+      }
+
+      if (embedding) {
+        this.db.prepare(`DELETE FROM memory_vec WHERE entry_id = ?`).run(id);
+        this.db
+          .prepare(`INSERT INTO memory_vec (entry_id, embedding) VALUES (?, ?)`)
+          .run(BigInt(id), vecToBlob(embedding));
+      }
+
+      return this.getById(id);
+    });
+    return tx();
+  }
+
+  /** Delete an entry and its vector. Returns true if a row was removed. */
+  delete(id: number): boolean {
+    const tx = this.db.transaction(() => {
+      this.db.prepare(`DELETE FROM memory_vec WHERE entry_id = ?`).run(id);
+      const info = this.db.prepare(`DELETE FROM memory_entries WHERE id = ?`).run(id);
+      return info.changes > 0;
+    });
+    return tx();
+  }
+
   close(): void {
     this.db.close();
   }
