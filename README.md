@@ -61,11 +61,11 @@ Requires **Node 22+**, on macOS (Apple silicon), Linux x64/arm64 (glibc) or Wind
 ```bash
 git clone https://github.com/YanpengQi7/mcp-recall.git
 cd mcp-recall
-npm install
+npm install --ignore-scripts
 npm run build
 ```
 
-The npm packages contain prebuilt binaries, so you need no compiler. npm 11 may warn that install scripts were not run; the server works without them.
+The npm packages contain the native binaries, so no install script is needed. Without `--ignore-scripts`, npm calls `node-gyp`, and the install fails if Python is missing.
 
 ### Verify it works
 
@@ -73,7 +73,7 @@ The npm packages contain prebuilt binaries, so you need no compiler. npm 11 may 
 npm run smoke      # runs all seven tools with the real model, in a temporary database
 ```
 
-The first run downloads the embedding model (one time). It is stored in `node_modules/@huggingface/transformers/.cache`, so a new `npm ci` downloads it again. Set `RECALL_MODEL_CACHE` to a folder of your choice to keep it.
+The first run downloads the embedding model (one time). It is stored in `node_modules/@huggingface/transformers/.cache`, so it is downloaded again after `npm ci`. Set `RECALL_MODEL_CACHE` to a folder of your choice to keep it.
 
 ### Upgrade from an older version
 

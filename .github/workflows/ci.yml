@@ -16,15 +16,13 @@ jobs:
         node: [22, 24, 26]
     env:
       RECALL_MODEL_CACHE: ${{ github.workspace }}/.cache/model
-      # Do not download the GPU files; the CPU files are in the package.
-      ONNXRUNTIME_NODE_INSTALL: skip
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
         with:
           node-version: ${{ matrix.node }}
           cache: npm
-      - run: npm ci
+      - run: npm ci --ignore-scripts # as in the README; the packages contain the binaries
       - run: npm run typecheck
       - name: Build and test
         run: npm test
