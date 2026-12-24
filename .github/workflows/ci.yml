@@ -1,0 +1,36 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        node: [22, 24, 26]
+    env:
+      RECALL_MODEL_CACHE: ${{ github.workspace }}/.cache/model
+      # Do not download the GPU files; the CPU files are in the package.
+      ONNXRUNTIME_NODE_INSTALL: skip
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ matrix.node }}
+          cache: npm
+      - run: npm ci
+      - run: npm run typecheck
+      - name: Build and test
+        run: npm test
+      - uses: actions/cache@v6
+        with:
+          path: .cache/model
+          key: all-MiniLM-L6-v2-q8
+      - name: Smoke test with the real model
+        run: npm run smoke
