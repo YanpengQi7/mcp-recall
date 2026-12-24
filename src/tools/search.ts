@@ -1,4 +1,5 @@
 import { z } from "zod";
+import type { EntryFilter } from "../db.js";
 import { embed } from "../embeddings.js";
 import { ok, type ToolDef } from "./types.js";
 
@@ -14,7 +15,7 @@ function snippet(body: string, n = 200): string {
 export const searchTool: ToolDef = {
   name: "search",
   description:
-    "Hybrid semantic + keyword search over recorded memories. Embeds the query locally for vector KNN, runs a full-text (BM25) keyword search, fuses the two with Reciprocal Rank Fusion, then applies a mild recency decay so stale notes fade unless strongly relevant. Handles both fuzzy intent (\"why did it OOM at night\") and exact-term recall (\"the note that mentioned OOMKilled\"). Use before solving a problem to check whether you've seen it before.",
+    "Hybrid semantic + keyword search over recorded memories. Embeds the query locally for vector KNN, runs a full-text (BM25) keyword search, fuses the two with Reciprocal Rank Fusion, then lowers the score by 5% for each month of age (0 after 20 months). Handles both fuzzy intent (\"why did it OOM at night\") and exact-term recall (\"the note that mentioned OOMKilled\"). Use before solving a problem to check whether you've seen it before.",
   inputShape: {
     query: z.string().min(1).describe("Natural-language description or keywords to look for."),
     k: z.number().int().positive().max(50).optional().describe("Number of results to return (default 5)."),
@@ -27,13 +28,14 @@ export const searchTool: ToolDef = {
   async handler(args, { store }) {
     const query: string = args.query;
     const k: number = args.k ?? 5;
-    const kindFilter: string | undefined = args.kind_filter;
-    const tagsFilter: string[] | undefined = args.tags_filter;
+    const filter: EntryFilter = { kind: args.kind_filter, tags: args.tags_filter };
 
+    // Both queries apply the filter before they cut to the pool size, so a
+    // match is found however many other entries score better.
     const pool = k * 3;
     const queryVec = await embed(query);
-    const vecHits = store.knn(queryVec, pool); // ordered by distance asc
-    const ftsHits = store.ftsSearch(query, pool); // ordered by bm25 asc
+    const vecHits = store.knn(queryVec, pool, filter); // ordered by distance asc
+    const ftsHits = store.ftsSearch(query, pool, filter); // ordered by bm25 asc
 
     // Reciprocal Rank Fusion: each list contributes 1/(RRF_K + rank).
     const fused = new Map<number, { rrf: number; vec: boolean; fts: boolean }>();
@@ -55,12 +57,6 @@ export const searchTool: ToolDef = {
     const results = [...fused.entries()]
       .map(([id, f]) => ({ id, ...f, row: store.getById(id) }))
       .filter((r) => r.row !== null)
-      .filter((r) => (kindFilter ? r.row!.kind === kindFilter : true))
-      .filter((r) =>
-        tagsFilter && tagsFilter.length > 0
-          ? tagsFilter.every((t) => r.row!.tags.includes(t))
-          : true
-      )
       .map((r) => {
         const row = r.row!;
         const months = (now - row.created_at) / SECONDS_PER_MONTH;

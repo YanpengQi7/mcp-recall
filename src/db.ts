@@ -23,6 +23,12 @@ export interface MemoryRow {
   created_at: number;
 }
 
+/** Limits search to one kind and/or to entries that have all of the given tags. */
+export interface EntryFilter {
+  kind?: string;
+  tags?: string[];
+}
+
 export function defaultDbPath(): string {
   if (process.env.RECALL_DB_PATH) return process.env.RECALL_DB_PATH;
   return join(homedir(), ".local", "share", "mcp-recall", "memory.db");
@@ -142,20 +148,28 @@ export class MemoryStore {
     return rows.map(hydrate);
   }
 
-  /** KNN over the vector index. Returns candidate rows joined with cosine distance. */
+  /**
+   * KNN over the vector index. Returns candidate rows joined with cosine distance.
+   *
+   * A filter has to be an `entry_id IN (...)` condition: vec0 applies that one
+   * during the scan, before it cuts to k. It would see a condition on a joined
+   * table only after the cut, and matches would be lost.
+   */
   knn(
     embedding: Float32Array,
-    limit: number
+    limit: number,
+    filter?: EntryFilter
   ): Array<{ row: MemoryRow; distance: number }> {
     const matches = this.db
       .prepare(
         `SELECT entry_id, distance
            FROM memory_vec
-          WHERE embedding MATCH ?
-            AND k = ?
+          WHERE embedding MATCH @embedding
+            AND k = @limit
+            ${isActive(filter) ? `AND entry_id IN (${FILTERED_IDS})` : ""}
           ORDER BY distance`
       )
-      .all(vecToBlob(embedding), limit) as Array<{
+      .all({ embedding: vecToBlob(embedding), limit, ...filterParams(filter) }) as Array<{
       entry_id: number;
       distance: number;
     }>;
@@ -249,7 +263,11 @@ export class MemoryStore {
   }
 
   /** Keyword search via FTS5. Returns ids ranked best-first (lower bm25 = better). */
-  ftsSearch(query: string, limit: number): Array<{ id: number; rank: number }> {
+  ftsSearch(
+    query: string,
+    limit: number,
+    filter?: EntryFilter
+  ): Array<{ id: number; rank: number }> {
     const match = buildFtsQuery(query);
     if (!match) return [];
     try {
@@ -257,11 +275,12 @@ export class MemoryStore {
         .prepare(
           `SELECT rowid AS id, bm25(memory_fts) AS rank
              FROM memory_fts
-            WHERE memory_fts MATCH ?
+            WHERE memory_fts MATCH @match
+              ${isActive(filter) ? `AND rowid IN (${FILTERED_IDS})` : ""}
             ORDER BY rank
-            LIMIT ?`
+            LIMIT @limit`
         )
-        .all(match, limit) as Array<{ id: number; rank: number }>;
+        .all({ match, limit, ...filterParams(filter) }) as Array<{ id: number; rank: number }>;
     } catch {
       // Malformed FTS expression — degrade gracefully to no keyword hits.
       return [];
@@ -299,6 +318,24 @@ export class MemoryStore {
   close(): void {
     this.db.close();
   }
+}
+
+/** Ids of the entries that pass an EntryFilter; takes filterParams(). */
+const FILTERED_IDS = `
+  SELECT id FROM memory_entries AS e
+   WHERE (@kind IS NULL OR e.kind = @kind)
+     AND NOT EXISTS (
+       SELECT 1 FROM json_each(@tags) AS wanted
+        WHERE wanted.value NOT IN (
+          SELECT CAST(value AS TEXT)
+            FROM json_each(CASE WHEN json_valid(e.tags) THEN e.tags ELSE '[]' END)))`;
+
+function isActive(filter?: EntryFilter): boolean {
+  return Boolean(filter?.kind || filter?.tags?.length);
+}
+
+function filterParams(filter?: EntryFilter): { kind: string | null; tags: string } {
+  return { kind: filter?.kind || null, tags: JSON.stringify(filter?.tags ?? []) };
 }
 
 /** Turn a free-text query into a safe FTS5 MATCH expression (OR of quoted terms). */
