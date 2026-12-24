@@ -43,7 +43,7 @@ export const recordTool: ToolDef = {
       .optional()
       .describe("Optional list of links (PRs, dashboards, docs, tickets)."),
     structured: z
-      .record(z.unknown())
+      .record(z.string(), z.unknown())
       .optional()
       .describe(
         'Optional structured fields, e.g. {symptom, root_cause, fix} for an incident. If provided and `body` is omitted, the body is built from these as markdown headers.'

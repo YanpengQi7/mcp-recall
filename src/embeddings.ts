@@ -1,5 +1,5 @@
 /**
- * Local sentence embeddings via @xenova/transformers.
+ * Local sentence embeddings via @huggingface/transformers.
  *
  * Model: Xenova/all-MiniLM-L6-v2 (384-dim, mean-pooled, L2-normalized).
  * On first use the model weights (~25MB) are downloaded to the transformers.js
@@ -8,13 +8,13 @@
  * Vectors are L2-normalized, so cosine distance == the metric we configure on
  * the sqlite-vec virtual table.
  */
-import { env, pipeline, type FeatureExtractionPipeline } from "@xenova/transformers";
+import { env, pipeline, type FeatureExtractionPipeline } from "@huggingface/transformers";
 
 export const EMBEDDING_DIM = 384;
 const MODEL_ID = "Xenova/all-MiniLM-L6-v2";
 
-// Never hit the network for anything other than the one-time model download,
-// and keep the cache under the user's data dir (overridable for testing).
+// Always use the hub model and its download cache, not a local ./models folder.
+// The cache is inside the installed package unless RECALL_MODEL_CACHE is set.
 env.allowLocalModels = false;
 if (process.env.RECALL_MODEL_CACHE) {
   env.cacheDir = process.env.RECALL_MODEL_CACHE;
@@ -25,7 +25,7 @@ let extractorPromise: Promise<FeatureExtractionPipeline> | null = null;
 function getExtractor(): Promise<FeatureExtractionPipeline> {
   if (!extractorPromise) {
     extractorPromise = pipeline("feature-extraction", MODEL_ID, {
-      quantized: true,
+      dtype: "q8", // the same model_quantized.onnx file that @xenova/transformers used
     });
   }
   return extractorPromise;

@@ -18,7 +18,7 @@ export const updateTool: ToolDef = {
       .optional()
       .describe("New full evidence URL list (replaces the old one)."),
     structured: z
-      .record(z.unknown())
+      .record(z.string(), z.unknown())
       .optional()
       .describe("Structured fields; if `body` is omitted, the new body is built from these."),
   },
