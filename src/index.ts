@@ -2,7 +2,8 @@
 /**
  * mcp-recall — a local-first structured memory server for Claude Code.
  *
- * Exposes four tools over stdio: record, search, recent, link_evidence.
+ * Exposes seven tools over stdio: record, search, recent, link_evidence,
+ * update, delete, stats.
  * All data lives in a local SQLite file; embeddings run locally via
  * transformers.js. No API keys, no network after the one-time model download.
  */

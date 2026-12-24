@@ -5,8 +5,8 @@
  *   node dist/index.js import < memories.jsonl
  *
  * The export format is JSON Lines — one entry per line, embeddings omitted
- * (they're recomputed deterministically on import, keeping files small and
- * portable across machines).
+ * (they're recomputed on import, keeping files small and portable across
+ * machines).
  */
 import { createInterface } from "node:readline";
 import { MemoryStore } from "./db.js";

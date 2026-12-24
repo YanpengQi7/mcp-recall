@@ -3,7 +3,10 @@ import { embed } from "../embeddings.js";
 import { bodyFromStructured } from "./structured.js";
 import { ok, type ToolDef } from "./types.js";
 
-// Cosine distance below this means "essentially the same memory" (~0.92+ similarity).
+// Cosine distance below this means "almost the same text" (~0.92+ similarity).
+// This catches repeats, not rewordings. With this model, 12 reworded pairs measured
+// 0.12 to 0.36 and 12 pairs of different notes measured 0.05 to 0.53, so a higher
+// limit would refuse notes that should be kept.
 const DEDUP_DISTANCE = 0.08;
 
 const DESCRIPTION = `Records a memory entry for later semantic recall.
