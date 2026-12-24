@@ -1,7 +1,12 @@
 /**
- * Standalone smoke test — exercises the store + embeddings without the MCP layer.
- * Run with: RECALL_DB_PATH=/tmp/recall-smoke.db npm run smoke
+ * Smoke test with the real embedding model — runs the tools without the MCP layer.
+ * Run with: npm run smoke
+ * It always uses a new temporary database and ignores RECALL_DB_PATH, so it
+ * cannot touch your own memories.
  */
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { MemoryStore } from "./db.js";
 import { recordTool } from "./tools/record.js";
 import { searchTool } from "./tools/search.js";
@@ -17,7 +22,8 @@ function payload(result: { content: Array<{ text: string }> }): any {
 }
 
 async function main() {
-  const store = new MemoryStore(process.env.RECALL_DB_PATH ?? "/tmp/recall-smoke.db");
+  const dir = mkdtempSync(join(tmpdir(), "mcp-recall-smoke-"));
+  const store = new MemoryStore(join(dir, "memory.db"));
   const ctx: ToolContext = { store };
 
   console.error("1) record (structured incident, generated body)");
@@ -168,6 +174,7 @@ async function main() {
   }
 
   store.close();
+  rmSync(dir, { recursive: true });
   console.error("\nALL SMOKE CHECKS PASSED ✅");
 }
 

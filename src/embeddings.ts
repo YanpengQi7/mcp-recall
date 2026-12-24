@@ -20,6 +20,15 @@ if (process.env.RECALL_MODEL_CACHE) {
   env.cacheDir = process.env.RECALL_MODEL_CACHE;
 }
 
+export type Embedder = (text: string) => Promise<Float32Array>;
+
+let customEmbedder: Embedder | null = null;
+
+/** Replace the model with another embedder. The tests use this, so they need no download. */
+export function setEmbedder(embedder: Embedder): void {
+  customEmbedder = embedder;
+}
+
 let extractorPromise: Promise<FeatureExtractionPipeline> | null = null;
 
 function getExtractor(): Promise<FeatureExtractionPipeline> {
@@ -33,11 +42,12 @@ function getExtractor(): Promise<FeatureExtractionPipeline> {
 
 /** Eagerly load the model so the first tool call isn't penalized. */
 export async function warmup(): Promise<void> {
-  await getExtractor();
+  if (!customEmbedder) await getExtractor();
 }
 
 /** Embed a single string into a 384-dim L2-normalized Float32Array. */
 export async function embed(text: string): Promise<Float32Array> {
+  if (customEmbedder) return customEmbedder(text);
   const extractor = await getExtractor();
   const output = await extractor(text, { pooling: "mean", normalize: true });
   // output.data is a Float32Array of length EMBEDDING_DIM
