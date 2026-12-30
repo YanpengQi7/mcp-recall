@@ -9,11 +9,15 @@ permissions:
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
+        os: [ubuntu-latest]
         node: [22, 24, 26]
+        include:
+          - { os: macos-latest, node: 24 }
+          - { os: windows-latest, node: 24 }
     env:
       RECALL_MODEL_CACHE: ${{ github.workspace }}/.cache/model
     steps:
@@ -30,5 +34,6 @@ jobs:
         with:
           path: .cache/model
           key: all-MiniLM-L6-v2-q8
+          enableCrossOsArchive: true
       - name: Smoke test with the real model
         run: npm run smoke
