@@ -1,190 +1,158 @@
 # mcp-recall
 
-A **local-first structured memory** for Claude Code, exposed over [MCP](https://modelcontextprotocol.io).
+**Incident and runbook memory for Claude Code.** Tell Claude what broke and what fixed it. Months later, in any project, Claude finds that note again when you describe the symptom, even in other words.
 
-Store the things you'd otherwise forget — incidents you've handled, code you've read, architecture decisions you've made, bugs that bit you, notes from a paper — into a local SQLite database, and let Claude pull them back out by **semantic search** the next time they're relevant.
-
-It closes a simple loop:
-
-> **investigate → respond → remember** … and next time, **recall**.
-
-The server needs no API key and no account. The database and the embeddings stay on your machine. The server's only network access is a one-time model download on first run. What Claude records or finds is part of your Claude conversation, like any other tool call.
-
----
-
-## Why
-
-LLM coding assistants are stateless across sessions. You solve a gnarly OOM at 3am, and three months later you (or your assistant) start from zero on the same class of bug. `mcp-recall` gives the assistant a small, deliberate long-term memory it can write to and search — so hard-won lessons compound instead of evaporating.
-
-It's intentionally **small**: 7 tools (`record`, `search`, `recent`, `link_evidence`, `update`, `delete`, `stats`), 1 table + a vector index + a full-text index, no web UI. It does one thing.
-
-## What you can store
-
-`kind` is **free text** — invent your own categories. These eight are good defaults:
-
-| `kind`     | Use it for |
-|------------|------------|
-| `incident` | On-call: symptom / root cause / fix |
-| `runbook`  | Step-by-step operational procedures |
-| `learning` | Structured notes from reading code, papers, or a new framework |
-| `decision` | Architecture choices, selection tradeoffs, ADR summaries |
-| `debug`    | A weird bug's reproduction path and the lesson |
-| `tip`      | CI/CD gotchas, env-config footguns, day-to-day dev tricks |
-| `note`     | Anything that doesn't fit a box |
-| `meeting`  | Key decisions and follow-ups from a discussion |
-
-## How it works
+It is a small [MCP](https://modelcontextprotocol.io) server. Your notes are in one SQLite file on your machine, and the embedding model runs locally. No API key and no account.
 
 ```
-record(...)  ──►  SQLite (memory_entries)
-                       │
-                       ├─ embed(title + body) ── all-MiniLM-L6-v2 (local, 384-dim) ──► sqlite-vec (memory_vec)
-                       │
-                       └─ title + body ──────────────────────────────────────────────► FTS5 (memory_fts)
+You:     Postgres storage keeps growing though the tables are small.
+Claude:  search("Postgres storage keeps growing though tables are small")
 
-search(query) ──► vector KNN  ┐
-                              ├─ Reciprocal Rank Fusion ──► recency-decay ──► top k
-                  FTS5 (BM25) ┘
+         #7  incident  2026-05-03   Disk full on the primary database
+             An unused replication slot kept the WAL files.
+             Fix: drop the slot and set max_slot_wal_keep_size.
 ```
 
-- **Embeddings**: `Xenova/all-MiniLM-L6-v2` via [`@huggingface/transformers`](https://github.com/huggingface/transformers.js) — runs locally, 384-dim, L2-normalized. ~25MB downloaded once to a local cache, then fully offline. The model is made for English; semantic search in other languages is weak. It reads only the first 512 tokens (about 350 words) of an entry; the full-text index covers the whole text.
-- **Vector search**: [`sqlite-vec`](https://github.com/asg017/sqlite-vec) `vec0` virtual table with cosine distance.
-- **Hybrid retrieval**: each query runs both a vector KNN and a full-text BM25 search (SQLite FTS5), fused with [Reciprocal Rank Fusion](https://plg.uwaterloo.ca/~gvcormac/cormacksigir09-rrf.pdf). This catches both fuzzy intent (*"why did it OOM at night"*) and exact-term recall (*"the note that mentioned `OOMKilled`"*). Each result reports which method matched it (`semantic`, `keyword`, or `semantic+keyword`). Keyword search uses only the letters a–z, digits and `_` of the query.
-- **Filters**: `kind_filter` and `tags_filter` are applied inside both queries, so a matching entry is found even if many others score better.
-- **Recency-aware ranking**: the fused score is multiplied by `max(0, 1 − 0.05 × months_since_created)`, so an entry loses 5% of its score per month and has a score of 0 after 20 months. This is strong: in a test with 24 entries, the best match was no longer in the top 5 when it was 12 months old. New entries about other things came first. Use `kind_filter`, `tags_filter` or a larger `k` to find old entries.
-- **Dedup guard**: `record` refuses to store an entry with almost the same text as an existing one (cosine distance ≤ 0.08) and points you at the existing entry instead — pass `force: true` to override. It catches repeats, not rewordings: in a test with 12 reworded pairs it caught none (distances 0.12 to 0.36). A higher limit would refuse notes that are different but look alike. One such pair is already refused: "Upgrade from Node 18 to 20" and "Upgrade from Node 20 to 22" with the same body.
+This is a real search result from the invented test notes in [`eval/data.js`](eval/data.js), shortened. The note does not contain the words "Postgres", "storage" or "growing".
+
+## Is it for you?
+
+Claude Code already has a memory. [Auto memory](https://code.claude.com/docs/en/memory) keeps notes per repository and loads an index of them at the start of each session. For facts about one project, use that. You need nothing else.
+
+mcp-recall is for knowledge that does not belong to one repository, such as what you learned on call:
+
+| | Auto memory | mcp-recall |
+|---|---|---|
+| Scope | one repository | all your projects |
+| At session start | loads the index, up to 200 lines or 25 KB | loads a few lines of instructions, no notes |
+| How a note is found | Claude reads the index and opens files | search by meaning and by keyword |
+| Who decides what is stored | Claude | you confirm each note |
+
+Other memory servers record your sessions automatically, or build a knowledge graph. This one does not. It stores only what you confirm, and it has no web page, no sync service and no team features.
 
 ## Install
 
-Requires **Node 22+**, on macOS (Apple silicon), Linux x64/arm64 (glibc) or Windows x64. Other platforms, such as Intel Macs, have no prebuilt ONNX Runtime or `sqlite-vec` binary.
+You need **Node 22+** on macOS (Apple silicon), Linux x64/arm64 (glibc) or Windows x64. Other platforms, such as Intel Macs, have no prebuilt ONNX Runtime or `sqlite-vec` binary.
 
 ```bash
 git clone https://github.com/YanpengQi7/mcp-recall.git
 cd mcp-recall
 npm install --ignore-scripts
 npm run build
+claude mcp add --scope user recall -- node "$PWD/dist/index.js"
 ```
 
-The npm packages contain the native binaries, so no install script is needed. Without `--ignore-scripts`, npm calls `node-gyp`, and the install fails if Python is missing.
+`--scope user` makes the memory available in all your projects. Without it, Claude Code adds the server only to the current folder. The npm packages contain the native binaries, so no install script is needed; without `--ignore-scripts`, npm calls `node-gyp`, and the install fails if Python is missing.
 
-### Verify it works
+Then start a new Claude Code session and try it:
 
-```bash
-npm run smoke      # runs all seven tools with the real model, in a temporary database
-```
+1. *"Record an incident: checkout pods were OOMKilled every night. The cache had no size limit. Fix: bound the cache."* Claude shows you the text it wants to store. Confirm it.
+2. In another project: *"A service runs out of memory while traffic is low. Have we seen this before?"*
 
-The first run downloads the embedding model (one time). It is stored in `node_modules/@huggingface/transformers/.cache`, so it is downloaded again after `npm ci`. Set `RECALL_MODEL_CACHE` to a folder of your choice to keep it.
+The first start downloads the embedding model once (about 25 MB). You do not have to wait for it: until it is there, notes are stored and found by keyword, and semantic search follows when the model has loaded.
 
-### Upgrade from an older version
+To check the installation without Claude Code, run `npm run smoke`. It uses all tools with the real model, in a temporary database.
 
-Existing databases keep working. The new library runs the same model file, but the vectors differ a little from the stored ones (cosine similarity 0.988 or more in a test with 58 texts). In a test with 20 queries, the top result was the same for 19. To recompute all vectors, export the database and import it into a new file; see [Sync between machines](#sync-between-machines).
+## What to store
 
-## Configure Claude Code
+`kind` is free text. These are good defaults:
 
-Add it to your MCP config (`~/.claude.json`, or your project's `.mcp.json`):
-
-```json
-{
-  "mcpServers": {
-    "recall": {
-      "command": "node",
-      "args": ["/absolute/path/to/mcp-recall/dist/index.js"]
-    }
-  }
-}
-```
-
-Or with the CLI:
-
-```bash
-claude mcp add recall -- node /absolute/path/to/mcp-recall/dist/index.js
-```
-
-Restart Claude Code; you should see the `record`, `search`, `recent`, `link_evidence`, `update`, `delete`, and `stats` tools available.
-
-### First-run sanity check (in Claude Code)
-
-After restarting, paste these one at a time into a Claude Code session to confirm every tool works end-to-end. The server starts the one-time model download (~25MB) when it starts, and the **first** message waits for it. If the download fails, restart Claude Code to try again.
-
-1. **record** — *"Record a tip titled 'vec0 needs BigInt primary keys' with body 'sqlite-vec rejects plain JS numbers as PK binds; pass BigInt(id).'"*
-   → Claude shows a de-identified version, you confirm, and it returns `recorded: true` with an id.
-2. **dedup guard** — repeat the same request, with the same title and body.
-   → it should come back `recorded: false`, `reason: near_duplicate`, pointing at the entry from step 1.
-3. **search (semantic)** — *"Search my memory for how to fix a sqlite-vec insert error."*
-   → the BigInt tip ranks first.
-4. **search (exact keyword)** — *"Search recall for the note mentioning BigInt."*
-   → same entry, with `matched: semantic+keyword`.
-5. **recent** — *"Show my most recent recall entries."*
-6. **link_evidence** — *"Attach https://github.com/asg017/sqlite-vec to that entry."*
-7. **update** — *"Update that entry's body to add: only INSERT is picky; DELETE accepts plain numbers."*
-8. **stats** — *"What's in my recall memory right now?"* → totals + per-kind breakdown.
-9. **delete** — *"Delete that test entry."* (cleanup)
-
-If all nine behave, the server is healthy. `npm run smoke` runs similar checks without Claude Code.
-
-### Database location
-
-Defaults to `~/.local/share/mcp-recall/memory.db`. Override with the `RECALL_DB_PATH` environment variable:
-
-```json
-{
-  "mcpServers": {
-    "recall": {
-      "command": "node",
-      "args": ["/absolute/path/to/mcp-recall/dist/index.js"],
-      "env": { "RECALL_DB_PATH": "/Users/me/notes/recall.db" }
-    }
-  }
-}
-```
-
-It's a SQLite database, not encrypted. You can read `memory_entries` with any SQLite client. While a server is running, new entries can be in `memory.db-wal` and not yet in `memory.db`, so stop Claude Code before you copy the file.
-
-## The tools
-
-### `record(kind, title, body?, tags?, evidence_urls?, structured?, force?)`
-Writes a memory entry and indexes it for recall.
-
-- `kind` — free-text category (see table above).
-- `body` — markdown. Optional **only** if `structured` is supplied.
-- `structured` — a dict (e.g. `{ symptom, root_cause, fix }`). If `body` is omitted, it's generated from these as markdown headers (`## Symptom`, `## Root cause`, `## Fix`).
-- `force` — by default a near-duplicate is refused (with a pointer to the existing entry); set `force: true` to store anyway.
+| `kind`     | Use it for |
+|------------|------------|
+| `incident` | Symptom, root cause, fix |
+| `runbook`  | Step-by-step operational procedures |
+| `debug`    | How you found a strange bug, and the lesson |
+| `decision` | Architecture choices and their trade-offs |
+| `learning` | Notes from reading code, papers or a new framework |
+| `tip`, `note`, `meeting` | Everything else |
 
 > [!IMPORTANT]
-> **The server does not filter secrets.** It stores the text it receives. The tool description tells the assistant to rewrite content into *pattern-level* language first — without customer IDs, PII, internal hostnames/IPs, secrets, and other specifics — and to confirm the rewritten version with you. This is an instruction to the model, not a check in the code, so read the text before you confirm.
+> **The server does not filter secrets.** It stores the text it receives. The tool description tells Claude to remove customer IDs, personal data, internal host names, secrets and other specifics first, and to show you the result. This is an instruction to the model, not a check in the code, so read the text before you confirm.
 >
 > - Raw: `shopper-api-prod-us-west-2 OOM at 3am, customer abc123 lost order`
 > - Recorded: `Service OOM during overnight low-traffic window — root cause was cache TTL misconfig, not load. Lesson: pre-deploy load tests should also warm cache.`
+>
+> The database is not encrypted.
 
-### `search(query, k=5, kind_filter?, tags_filter?)`
-Semantic and keyword search with recency-decay reranking. Returns `{ id, kind, title, snippet, score, matched, created_at, tags }`. `tags_filter` matches entries containing **all** the given tags.
+## The tools
 
-### `recent(k=10, kind_filter?)`
-Most recent entries, newest first — for "what was that thing I jotted down the other day?"
+| Tool | What it does |
+|---|---|
+| `search(query, k=5, kind_filter?, tags_filter?)` | Search by meaning and keyword. Returns the first 200 characters of each entry, its date and its score. `tags_filter` needs **all** given tags. |
+| `get(id)` | One entry with its full text and links. |
+| `record(kind, title, body?, tags?, evidence_urls?, structured?, force?)` | Store an entry. `structured` is a dict such as `{symptom, root_cause, fix}`; without a `body`, the body is made from it. |
+| `update(id, ...)` | Change only the fields you pass. |
+| `link_evidence(entry_id, url)` | Attach a PR, dashboard or ticket. |
+| `recent(k=10, kind_filter?)` | Newest entries first. |
+| `stats()` | Number of entries, by kind, with the oldest and newest date. |
+| `delete(id)` | Remove an entry for good. |
 
-### `link_evidence(entry_id, url)`
-Attaches an evidence URL (PR, dashboard, doc, ticket) to an existing entry. Idempotent.
+The server also gives Claude short instructions: search before you investigate an error, read the full note before you follow it, say how old it is, and offer to record the lesson at the end. You can read them in [`src/index.ts`](src/index.ts). Whether Claude follows them in a given session is up to the model. How often it does has not been measured.
 
-### `update(id, kind?, title?, body?, tags?, evidence_urls?, structured?)`
-Revises an entry in place — only the fields you pass change. If `title` or `body` changes, the embedding is recomputed so search stays accurate. The de-identification instruction from `record` applies here too.
+## How search works
 
-### `delete(id)`
-Permanently removes an entry and its embedding. Use for wrong/obsolete notes; prefer `update` if you only want to revise.
+```
+search(query) ──► vector search (cosine similarity)  ┐
+                                                     ├─ similarity + up to 0.2 for matching words ──► top k
+                  keyword search (FTS5, BM25)        ┘
+```
 
-### `stats()`
-Returns total entry count, a breakdown by `kind`, and the oldest/newest timestamps (epoch + ISO). Handy for getting a sense of the store before searching.
+- **Embeddings**: `Xenova/all-MiniLM-L6-v2`, 384 dimensions. It reads only the first 512 tokens (about 350 words) of an entry. Keyword search covers the whole text.
+- **Languages**: the model is made for English. For Chinese, Japanese and Korean, keyword search compares pairs of characters, which helps where the model is weak.
+- **Age does not lower the score.** An incident from last year is as easy to find as one from last week. Each result has its date, and Claude is told to prefer the newer entry if two disagree.
+- **Duplicates**: `record` refuses almost the same text (cosine distance up to 0.08; `force: true` stores it anyway). Up to a distance of 0.4 it stores the entry and names up to three close older ones, so that Claude can offer to merge them.
 
-## Sync between machines
+### Measured
 
-The simplest way is to stop Claude Code and copy `memory.db`. Do not copy or sync the file while a server is running; the copy can be incomplete. There are also CLI subcommands that export/import **JSON Lines** (embeddings are recomputed on import, so files stay small). Import adds every line and does not check for duplicates, so importing the same file twice stores each entry twice:
+`npm run eval` runs these tests with the real model. The set is small: 24 English and 8 Chinese notes, all invented for this test, with queries by the same author. Use the numbers to compare versions, not to predict your results. "Before" is commit [`ff27c2f`](https://github.com/YanpengQi7/mcp-recall/commit/ff27c2f), which merged the two result lists by rank and lowered the score by 5% per month.
+
+| The right note is in the top 5 | Before | Now |
+|---|---|---|
+| 24 queries in other words, note is new | 17 | 23 |
+| the same, note is 12 months old | 0 | 23 |
+| 24 more queries, not used to choose the ranking, note is new | 21 | 24 |
+| the same, note is 12 months old | 0 | 24 |
+| 12 exact terms such as `JWKS`, note is 12 months old | 0 | 12 |
+| 8 Chinese queries, note is new | 7 | 8 |
+
+What it still does badly:
+
+- When a new note replaced an old one, the new one was first in 3 of 6 cases. Before, it was 6 of 6, but then the old note was often missing. Now both are in the top 5 in 6 of 6 cases, with their dates.
+- Of 12 lessons recorded again in other words, `record` refused 1 and named the older note for 10. It also refused 1 of 6 pairs that are different: "Upgrade from Node 18 to 20" and "Upgrade from Node 20 to 22" with the same body.
+- In a separate test with 2,000 sections of real technical documentation as extra notes (not in this repository), the first 24 queries found the right note in the top 5 only 6 times, and the second 24 found it 20 times. Use `kind_filter` or `tags_filter` in a large collection.
+
+### When the model cannot be downloaded
+
+A blocked network often does not refuse a connection; it just never answers. So no tool call waits for the download longer than 20 seconds after its start. Until the model is there, `search` uses keywords only and says so, and `record` stores the entry without a vector. The missing vectors are added when the model has loaded. A download that receives nothing for 30 seconds is given up, and a call after one minute tries again.
+
+## Settings
+
+All are environment variables. Pass them with `claude mcp add --scope user recall -e NAME=value -- node ...`, or in the `env` part of the JSON config ([example](.mcp.json.example)).
+
+| Variable | Default | |
+|---|---|---|
+| `RECALL_DB_PATH` | `~/.local/share/mcp-recall/memory.db` | The database file |
+| `RECALL_MODEL_CACHE` | inside `node_modules` | Where the model is stored. Set it to keep the model after `npm ci`. |
+| `RECALL_MODEL_HOST` | `https://huggingface.co` | A mirror with the same paths, if you cannot reach Hugging Face |
+| `RECALL_MODEL_WAIT_MS` | `20000` | How long a tool call waits for the model |
+| `RECALL_MODEL_STALL_MS` | `30000` | When a silent download is given up |
+
+## Upgrade
+
+Close all Claude Code sessions, then run `git pull`, `npm install --ignore-scripts` and `npm run build`. Existing databases keep working: the first start rebuilds the keyword index, and your entries and vectors stay as they are.
+
+If your database is from before the change to `@huggingface/transformers` (December 2026), its vectors differ a little from new ones (cosine similarity 0.988 or more in a test with 58 texts). To recompute them, export the database and import it into a new file.
+
+## Backup and sync
 
 ```bash
-# on machine A
-RECALL_DB_PATH=~/.local/share/mcp-recall/memory.db node dist/index.js export > memories.jsonl
-
-# on machine B (adds to its store)
-RECALL_DB_PATH=~/.local/share/mcp-recall/memory.db node dist/index.js import < memories.jsonl
+node dist/index.js export > memories.jsonl     # one JSON object per line, without vectors
+node dist/index.js import < memories.jsonl     # adds to the store
 ```
+
+Import skips entries that are already stored with the same kind, title and text, so you can import the same file again. If you changed an entry on one machine, import adds the changed version as a new entry. Both commands use `RECALL_DB_PATH`.
+
+You can also copy `memory.db`, but close Claude Code first. While a server is running, new entries can be in `memory.db-wal`, and the copy can be incomplete.
 
 ## Data model
 
@@ -207,45 +175,21 @@ CREATE VIRTUAL TABLE memory_vec USING vec0(
   embedding float[384] distance_metric=cosine
 );
 
--- FTS5 full-text index (rowid mirrors memory_entries.id), kept in sync on writes
+-- FTS5 full-text index (rowid mirrors memory_entries.id), kept in sync on writes.
+-- Chinese, Japanese and Korean characters are stored with spaces around them.
 CREATE VIRTUAL TABLE memory_fts USING fts5(title, body);
 ```
 
 ## Development
 
 ```bash
-npm run build     # compile TypeScript -> dist/
-npm run dev       # tsc --watch
-npm run typecheck # check types only
 npm test          # build + tests with a fake embedder, no model download
 npm run smoke     # all tools with the real model, needs a build first
+npm run eval      # search quality with the real model, needs a build first
+npm run typecheck
 ```
 
-```
-mcp-recall/
-├── src/
-│   ├── index.ts            # MCP server + export/import CLI subcommands
-│   ├── db.ts               # SQLite + sqlite-vec + FTS5 store
-│   ├── embeddings.ts       # local all-MiniLM-L6-v2 embeddings
-│   ├── cli.ts              # JSONL export / import
-│   ├── smoke.ts            # smoke test with the real model
-│   └── tools/
-│       ├── types.ts
-│       ├── structured.ts   # structured-dict -> markdown body helper
-│       ├── record.ts
-│       ├── search.ts
-│       ├── recent.ts
-│       ├── link_evidence.ts
-│       ├── update.ts
-│       ├── delete.ts
-│       └── stats.ts
-├── test/                   # Node test runner; fake-embedder.js replaces the model
-└── dist/                   # build output
-```
-
-## Tech stack
-
-TypeScript (ESM, strict) · [`@modelcontextprotocol/sdk`](https://github.com/modelcontextprotocol/typescript-sdk) (stdio) · [`better-sqlite3`](https://github.com/WiseLibs/better-sqlite3) · [`sqlite-vec`](https://github.com/asg017/sqlite-vec) · [`@huggingface/transformers`](https://github.com/huggingface/transformers.js)
+TypeScript, [`@modelcontextprotocol/sdk`](https://github.com/modelcontextprotocol/typescript-sdk), [`better-sqlite3`](https://github.com/WiseLibs/better-sqlite3), [`sqlite-vec`](https://github.com/asg017/sqlite-vec), [`@huggingface/transformers`](https://github.com/huggingface/transformers.js).
 
 ## License
 

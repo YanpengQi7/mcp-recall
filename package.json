@@ -1,9 +1,27 @@
 {
   "name": "mcp-recall",
   "version": "0.1.0",
-  "description": "A local-first MCP server that gives Claude Code a structured, semantically-searchable long-term memory — incidents, code reading, architecture decisions, debugging lessons, paper notes.",
+  "description": "Local incident and runbook memory for Claude Code over MCP: search past incidents by symptom, by meaning and by keyword. SQLite, local embeddings, no account.",
   "type": "module",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/YanpengQi7/mcp-recall.git"
+  },
+  "homepage": "https://github.com/YanpengQi7/mcp-recall#readme",
+  "bugs": "https://github.com/YanpengQi7/mcp-recall/issues",
+  "keywords": [
+    "mcp",
+    "mcp-server",
+    "claude-code",
+    "memory",
+    "incident-response",
+    "runbook",
+    "sre",
+    "on-call",
+    "sqlite",
+    "local-first"
+  ],
   "bin": {
     "mcp-recall": "dist/index.js"
   },
@@ -17,7 +35,8 @@
     "dev": "tsc --watch",
     "typecheck": "tsc --noEmit",
     "test": "npm run build && node --test \"test/*.test.js\"",
-    "smoke": "node dist/smoke.js"
+    "smoke": "node dist/smoke.js",
+    "eval": "node eval/run.js"
   },
   "engines": {
     "node": ">=22"
