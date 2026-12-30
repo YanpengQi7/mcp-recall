@@ -5,6 +5,7 @@ export const linkEvidenceTool: ToolDef = {
   name: "link_evidence",
   description:
     "Attaches an evidence URL (PR, dashboard, doc, ticket, commit) to an existing memory entry. Idempotent: re-adding the same URL is a no-op.",
+  annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   inputShape: {
     entry_id: z.number().int().positive().describe("The id of the memory entry to update."),
     url: z.string().min(1).describe("The URL to attach."),

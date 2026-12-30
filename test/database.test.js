@@ -1,0 +1,89 @@
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, beforeEach, test } from "node:test";
+import { fileURLToPath } from "node:url";
+import Database from "better-sqlite3";
+import * as sqliteVec from "sqlite-vec";
+import { MemoryStore } from "../dist/db.js";
+import { fakeEmbed } from "./fake-embedder.js";
+
+let dir;
+beforeEach(() => (dir = mkdtempSync(join(tmpdir(), "mcp-recall-test-"))));
+afterEach(() => rmSync(dir, { recursive: true, force: true }));
+
+/** A database as the versions before `user_version = 1` wrote it. */
+async function oldDatabase(path, { withFts }) {
+  const db = new Database(path);
+  sqliteVec.load(db);
+  db.exec(`
+    CREATE TABLE memory_entries (
+      id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, title TEXT NOT NULL, body TEXT NOT NULL,
+      tags TEXT NOT NULL DEFAULT '[]', evidence_urls TEXT NOT NULL DEFAULT '[]', created_at INTEGER NOT NULL);
+    CREATE VIRTUAL TABLE memory_vec USING vec0(
+      entry_id INTEGER PRIMARY KEY, embedding float[384] distance_metric=cosine);`);
+  if (withFts) db.exec("CREATE VIRTUAL TABLE memory_fts USING fts5(title, body)");
+  const notes = [["Cache had no limit", "Pods were OOMKilled."], ["Postgres 数据库连接池耗尽", "事务太长。"]];
+  for (const [i, [title, body]] of notes.entries()) {
+    db.prepare(
+      `INSERT INTO memory_entries (kind, title, body, tags, evidence_urls, created_at)
+       VALUES ('incident', ?, ?, '["a"]', '["https://example.com"]', 1700000000)`
+    ).run(title, body);
+    const vector = await fakeEmbed(`${title}\n\n${body}`);
+    db.prepare("INSERT INTO memory_vec VALUES (?, ?)").run(BigInt(i + 1), Buffer.from(vector.buffer));
+    if (withFts) db.prepare("INSERT INTO memory_fts (rowid, title, body) VALUES (?, ?, ?)").run(i + 1, title, body);
+  }
+  db.close();
+}
+
+for (const withFts of [true, false]) {
+  test(`an old database ${withFts ? "with" : "without"} a keyword index keeps its entries`, async () => {
+    const path = join(dir, "memory.db");
+    await oldDatabase(path, { withFts });
+    for (let start = 0; start < 2; start++) {
+      const store = new MemoryStore(path);
+      assert.deepEqual(store.getById(1), {
+        id: 1,
+        kind: "incident",
+        title: "Cache had no limit",
+        body: "Pods were OOMKilled.",
+        tags: ["a"],
+        evidence_urls: ["https://example.com"],
+        created_at: 1700000000,
+      });
+      assert.deepEqual(store.ftsSearch("OOMKilled", 5).map((h) => h.id), [1]);
+      assert.deepEqual(store.ftsSearch("连接池", 5).map((h) => h.id), [2]);
+      assert.equal(store.knn(await fakeEmbed("Cache had no limit"), 5)[0].row.id, 1);
+      assert.equal(store.entriesWithoutVector().length, 0);
+      store.close();
+    }
+  });
+}
+
+test("import skips entries that are already stored", () => {
+  const lines = [
+    { kind: "tip", title: "a", body: "one", tags: ["x"], created_at: 1700000000 },
+    { kind: "tip", title: "a", body: "two" },
+    { kind: "note", title: "a", body: "one" },
+  ].map((row) => JSON.stringify(row) + "\n");
+  const run = (command, input) => {
+    const result = spawnSync(
+      process.execPath,
+      [
+        "--import",
+        new URL("./fake-embedder.js", import.meta.url).href,
+        fileURLToPath(new URL("../dist/index.js", import.meta.url)),
+        command,
+      ],
+      { input, encoding: "utf8", env: { ...process.env, RECALL_DB_PATH: join(dir, "memory.db") } }
+    );
+    assert.equal(result.status, 0, result.stderr);
+    return result;
+  };
+  assert.match(run("import", lines.join("")).stderr, /imported 3 entries, already stored 0, skipped 0/);
+  const exported = run("export").stdout;
+  assert.equal(exported.trim().split("\n").length, 3);
+  assert.match(run("import", exported).stderr, /imported 0 entries, already stored 3, skipped 0/);
+});

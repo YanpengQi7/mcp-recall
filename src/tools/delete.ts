@@ -5,6 +5,7 @@ export const deleteTool: ToolDef = {
   name: "delete",
   description:
     "Permanently removes a memory entry and its embedding. Use when a note is wrong, obsolete, or was recorded by mistake. This cannot be undone — prefer `update` if you only want to revise.",
+  annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: false },
   inputShape: {
     id: z.number().int().positive().describe("The id of the entry to delete."),
   },

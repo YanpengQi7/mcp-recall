@@ -36,6 +36,12 @@ async function call(name, args) {
   return { isError: result.isError ?? false, ...JSON.parse(result.content[0].text) };
 }
 
+test("the server tells the model when to use it", () => {
+  const text = client.getInstructions();
+  assert.match(text, /Before you investigate an error/);
+  assert.ok(text.length < 4096); // Claude Code cuts longer instructions
+});
+
 test("initialize", () => {
   assert.equal(client.getServerVersion().name, "mcp-recall");
   assert.ok(client.getServerCapabilities().tools);
@@ -45,7 +51,11 @@ test("tools/list", async () => {
   const { tools } = await client.listTools();
   assert.deepEqual(
     tools.map((t) => t.name).sort(),
-    ["delete", "link_evidence", "recent", "record", "search", "stats", "update"]
+    ["delete", "get", "link_evidence", "recent", "record", "search", "stats", "update"]
+  );
+  assert.deepEqual(
+    tools.filter((t) => t.annotations.readOnlyHint).map((t) => t.name).sort(),
+    ["get", "recent", "search", "stats"]
   );
   const search = tools.find((t) => t.name === "search");
   assert.deepEqual(search.inputSchema.required, ["query"]);

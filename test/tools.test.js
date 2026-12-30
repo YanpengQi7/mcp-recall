@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
 import { afterEach, beforeEach, test } from "node:test";
 import { MemoryStore } from "../dist/db.js";
-import { EMBEDDING_DIM, setEmbedder } from "../dist/embeddings.js";
+import { EMBEDDING_DIM, ModelNotReady, setEmbedder } from "../dist/embeddings.js";
+import { getTool } from "../dist/tools/get.js";
 import { recordTool } from "../dist/tools/record.js";
 import { searchTool } from "../dist/tools/search.js";
+import { updateTool } from "../dist/tools/update.js";
 import { fakeEmbed } from "./fake-embedder.js";
 
 const MONTH = 60 * 60 * 24 * 30;
@@ -71,55 +73,130 @@ test("empty filters do not filter", async () => {
   assert.equal(found.count, 21);
 });
 
-test("rank fusion adds 1/(60 + rank) from each list", async () => {
-  // The angle to the query decides the semantic order. Fillers are at 0.5.
-  const angle = { query: 0, both: 0.1, semanticOnly: 0.2, keywordOnly: 1.5 };
-  const embed = async (text) => {
-    const a = angle[text.split(/\s/)[0]] ?? 0.5;
+/** An embedder where the first word of a text decides its cosine to the query. */
+function embedByCosine(cosines) {
+  return async (text) => {
+    const cos = cosines[text.split(/\s/)[0]] ?? 0;
     const vector = new Array(EMBEDDING_DIM).fill(0);
-    vector[0] = Math.cos(a);
-    vector[1] = Math.sin(a);
+    vector[0] = cos;
+    vector[1] = Math.sqrt(1 - cos * cos);
     return Float32Array.from(vector);
   };
+}
+
+test("the score is the cosine similarity plus at most 0.2 for matching words", async () => {
+  const embed = embedByCosine({ query: 1, close: 0.6, exact: 0.58, filler: 0.5, far: 0.1 });
   setEmbedder(embed);
   const add = async (title, body) =>
     store.insert(
       { kind: "note", title, body, tags: [], evidence_urls: [], created_at: now() },
       await embed(title)
     );
-  await add("both", "needle needle needle");
-  await add("semanticOnly", "hay");
-  await add("keywordOnly", "one needle in a longer text about something else");
-  for (let i = 0; i < 8; i++) await add(`filler${i}`, "hay");
+  await add("close", "hay");
+  await add("exact", "needle");
+  await add("far", "needle");
+  // More fillers than the candidate pool of 30, so only the keyword search finds "far".
+  for (let i = 0; i < 40; i++) await add("filler", "hay");
 
-  // k=3 takes 9 candidates per list, so the semantic list ends before keywordOnly.
-  const { results } = await call(searchTool, { query: "query needle", k: 3 });
-  assert.deepEqual(
-    results.map((r) => [r.title, r.matched, r.score]),
-    [
-      ["both", "semantic+keyword", 0.033333], // 1/60 + 1/60
-      ["semanticOnly", "semantic", 0.016393], // 1/61
-      ["keywordOnly", "keyword", 0.016393], // 1/61
-    ]
-  );
+  const { results } = await call(searchTool, { query: "query needle", k: 10 });
+  assert.deepEqual(results.slice(0, 2).map((r) => [r.title, r.matched]), [
+    ["exact", "semantic+keyword"],
+    ["close", "semantic"],
+  ]);
+  assert.equal(results[1].score, 0.6);
+  assert.ok(results[0].score > 0.6 && results[0].score < 0.78);
+
+  assert.ok(Math.abs(store.distanceTo(await embed("query"), 3) - 0.9) < 1e-6);
 });
 
-test("the score falls by 5% a month and reaches 0 after 20 months", async () => {
-  for (const [months, factor] of [[0, 1], [4, 0.8], [10, 0.5], [20, 0], [40, 0]]) {
-    const id = await insert({ title: "same text", created_at: now() - months * MONTH });
-    const { results } = await call(searchTool, { query: "same text" });
-    assert.ok(Math.abs(results[0].score - (2 / 60) * factor) < 1e-5, `${months} months`);
-    store.delete(id);
-  }
+test("age does not lower the score, and decides only between equal scores", async () => {
+  const old = await insert({ title: "rotate the signing key", created_at: now() - 48 * MONTH });
+  const other = await insert({ title: "rotate the log files" });
+  const found = await call(searchTool, { query: "rotate the signing key" });
+  assert.deepEqual(found.results.map((r) => r.id), [old, other]);
+  assert.equal(found.results[1].created, new Date().toISOString().slice(0, 10));
+
+  const same = await insert({ title: "rotate the signing key" });
+  const again = await call(searchTool, { query: "rotate the signing key" });
+  assert.deepEqual(again.results.map((r) => r.id), [same, old, other]);
 });
 
-test("a newer entry passes a slightly better but older one, also with a filter", async () => {
-  const old = await insert({ kind: "tip", title: "rotate the signing key", created_at: now() - 12 * MONTH });
-  const recent = await insert({ kind: "tip", title: "rotate the signing key now" });
-  for (const args of [{}, { kind_filter: "tip" }]) {
-    const found = await call(searchTool, { query: "rotate the signing key", ...args });
-    assert.deepEqual(found.results.map((r) => r.id), [recent, old]);
-  }
+test("keyword search works for Chinese and for accented words", async () => {
+  setEmbedder(async () => {
+    throw new ModelNotReady("off"); // keyword search only
+  });
+  const add = (title, body) =>
+    store.insert({ kind: "note", title, body, tags: [], evidence_urls: [], created_at: now() }, null);
+  const pool = add("数据库连接池耗尽", "所有线程都在等待空闲连接。");
+  const cert = add("证书过期 on nginx", "代理没有重新加载证书文件。");
+  const cafe = add("Déploiement échoué", "Le délai était trop court.");
+  const ids = async (query) => (await call(searchTool, { query })).results.map((r) => r.id);
+  assert.deepEqual(await ids("连接池满了怎么办"), [pool]);
+  assert.deepEqual(await ids("证书"), [cert]);
+  assert.deepEqual(await ids("nginx证书"), [cert]);
+  assert.deepEqual(await ids("échoué"), [cafe]);
+  assert.deepEqual(await ids("“” * ( ) - NEAR \" '"), []);
+  assert.equal((await call(getTool, { id: pool })).title, "数据库连接池耗尽");
+});
+
+test("get returns the full text that search and recent cut", async () => {
+  const body = "1. Stop writes.\n".repeat(50) + "51. Start writes.";
+  const id = await insert({ kind: "runbook", title: "Fail over", body });
+  assert.ok((await call(searchTool, { query: "fail over" })).results[0].snippet.length < 210);
+  assert.equal((await call(getTool, { id })).body, body);
+  await assert.rejects(call(getTool, { id: 999 }), /No memory entry with id 999/);
+});
+
+test("without the model, notes are stored and found by keyword, and get their vectors later", async () => {
+  const before = await call(recordTool, { kind: "tip", title: "drain the node first", body: "Then restart it." });
+  let working = false;
+  setEmbedder(async (text) => {
+    if (!working) throw new ModelNotReady("The model is still loading.");
+    return fakeEmbed(text);
+  });
+  const vectors = () => store.db.prepare("SELECT count(*) AS n FROM memory_vec").get().n;
+
+  const saved = await call(recordTool, { kind: "tip", title: "bound the cache", body: "It had no limit." });
+  assert.equal(saved.recorded, true);
+  assert.match(saved.note, /not ready/);
+  const repeat = await call(recordTool, { kind: "tip", title: "bound the cache", body: "It had no limit." });
+  assert.equal(repeat.recorded, false);
+
+  // The old vector belongs to the old text, so it must go.
+  const updated = await call(updateTool, { id: before.id, body: "Then reboot it." });
+  assert.equal(updated.reembedded, false);
+  assert.equal(vectors(), 0);
+
+  const found = await call(searchTool, { query: "cache limit" });
+  assert.match(found.note, /Keyword search only.*still loading/);
+  assert.deepEqual(found.results.map((r) => [r.id, r.matched]), [[saved.id, "keyword"]]);
+
+  working = true;
+  const later = await call(searchTool, { query: "cache limit" });
+  assert.equal(later.note, undefined);
+  assert.equal(later.results[0].matched, "semantic+keyword");
+  assert.equal(vectors(), 2);
+});
+
+test("a vector for a text that changed in the meantime is not stored", async () => {
+  const entry = { kind: "note", title: "a", body: "old", tags: [], evidence_urls: [], created_at: now() };
+  const id = store.insert(entry, null);
+  const row = store.getById(id);
+  store.update(id, { body: "new" });
+  store.addVector(row, await fakeEmbed("a\n\nold"));
+  assert.equal(store.entriesWithoutVector().length, 1);
+});
+
+test("record names close entries, but stores the note", async () => {
+  setEmbedder(embedByCosine({ first: 1, close: 0.7, far: 0.5 }));
+  const record = (title) => call(recordTool, { kind: "note", title, body: "x" });
+  const first = await record("first");
+  assert.equal(first.similar_entries, undefined);
+  assert.equal((await record("far")).similar_entries, undefined);
+  store.delete(first.id + 1);
+  const close = await record("close");
+  assert.equal(close.recorded, true);
+  assert.deepEqual(close.similar_entries.map((s) => [s.id, s.distance]), [[first.id, 0.3]]);
 });
 
 test("record refuses a repeat, and force stores it", async () => {

@@ -1,21 +1,22 @@
 import { z } from "zod";
 import type { EntryFilter } from "../db.js";
-import { embed } from "../embeddings.js";
-import { ok, type ToolDef } from "./types.js";
+import { tryEmbed } from "../embeddings.js";
+import { isoDate, ok, snippet, type ToolDef } from "./types.js";
+import { addMissingVectors } from "./vectors.js";
 
-const SECONDS_PER_MONTH = 60 * 60 * 24 * 30;
-const DECAY_PER_MONTH = 0.05;
-const RRF_K = 60; // standard Reciprocal Rank Fusion constant
-
-function snippet(body: string, n = 200): string {
-  const flat = body.replace(/\s+/g, " ").trim();
-  return flat.length <= n ? flat : flat.slice(0, n) + "…";
-}
+// score = cosine similarity + a bonus of at most KEYWORD_WEIGHT for matching words.
+// bm25 / (bm25 + KEYWORD_HALF) turns the open-ended BM25 value into 0..1, so rare
+// words count and common words such as "the" add almost nothing. Merging the two
+// lists by rank does not have this property: there, a weak keyword match moved the
+// right note down. `npm run eval` measures it.
+const KEYWORD_WEIGHT = 0.2;
+const KEYWORD_HALF = 5;
 
 export const searchTool: ToolDef = {
   name: "search",
   description:
-    "Hybrid semantic + keyword search over recorded memories. Embeds the query locally for vector KNN, runs a full-text (BM25) keyword search, fuses the two with Reciprocal Rank Fusion, then lowers the score by 5% for each month of age (0 after 20 months). Handles both fuzzy intent (\"why did it OOM at night\") and exact-term recall (\"the note that mentioned OOMKilled\"). Use before solving a problem to check whether you've seen it before.",
+    "Searches the recorded memories by meaning and by keyword. Handles both fuzzy intent (\"why did it OOM at night\") and exact terms (\"the note that mentioned OOMKilled\"). Use it before you investigate an error, an alert or an outage, to check whether it was seen before. Results are cut to 200 characters; use `get` for the full text. Age does not lower the score, so compare the `created` dates: if two entries disagree, trust the newer one.",
+  annotations: { readOnlyHint: true, openWorldHint: false },
   inputShape: {
     query: z.string().min(1).describe("Natural-language description or keywords to look for."),
     k: z.number().int().positive().max(50).optional().describe("Number of results to return (default 5)."),
@@ -30,52 +31,52 @@ export const searchTool: ToolDef = {
     const k: number = args.k ?? 5;
     const filter: EntryFilter = { kind: args.kind_filter, tags: args.tags_filter };
 
+    const embedded = await tryEmbed(query);
+    if (embedded.vector) await addMissingVectors(store);
+
     // Both queries apply the filter before they cut to the pool size, so a
     // match is found however many other entries score better.
-    const pool = k * 3;
-    const queryVec = await embed(query);
-    const vecHits = store.knn(queryVec, pool, filter); // ordered by distance asc
-    const ftsHits = store.ftsSearch(query, pool, filter); // ordered by bm25 asc
-
-    // Reciprocal Rank Fusion: each list contributes 1/(RRF_K + rank).
-    const fused = new Map<number, { rrf: number; vec: boolean; fts: boolean }>();
-    vecHits.forEach((h, rank) => {
-      fused.set(h.row.id, { rrf: 1 / (RRF_K + rank), vec: true, fts: false });
-    });
-    ftsHits.forEach((h, rank) => {
-      const add = 1 / (RRF_K + rank);
-      const prev = fused.get(h.id);
-      if (prev) {
-        prev.rrf += add;
-        prev.fts = true;
-      } else {
-        fused.set(h.id, { rrf: add, vec: false, fts: true });
+    const pool = Math.max(30, k * 3);
+    const found = new Map<number, { score: number; semantic: boolean; keyword: boolean }>();
+    if (embedded.vector) {
+      for (const hit of store.knn(embedded.vector, pool, filter)) {
+        found.set(hit.row.id, { score: 1 - hit.distance, semantic: true, keyword: false });
       }
-    });
+    }
+    for (const hit of store.ftsSearch(query, pool, filter)) {
+      let entry = found.get(hit.id);
+      if (!entry) {
+        const distance = embedded.vector ? store.distanceTo(embedded.vector, hit.id) : null;
+        entry = { score: distance === null ? 0 : 1 - distance, semantic: false, keyword: false };
+        found.set(hit.id, entry);
+      }
+      const bm25 = -hit.rank; // FTS5 returns negative values, lower is better
+      entry.score += (KEYWORD_WEIGHT * bm25) / (bm25 + KEYWORD_HALF);
+      entry.keyword = true;
+    }
 
-    const now = Math.floor(Date.now() / 1000);
-    const results = [...fused.entries()]
-      .map(([id, f]) => ({ id, ...f, row: store.getById(id) }))
+    const results = [...found]
+      .map(([id, f]) => ({ ...f, row: store.getById(id)! }))
       .filter((r) => r.row !== null)
-      .map((r) => {
-        const row = r.row!;
-        const months = (now - row.created_at) / SECONDS_PER_MONTH;
-        const recency = Math.max(0, 1 - DECAY_PER_MONTH * months);
-        const score = r.rrf * recency;
-        return {
-          id: row.id,
-          kind: row.kind,
-          title: row.title,
-          snippet: snippet(row.body),
-          score: Number(score.toFixed(6)),
-          matched: r.vec && r.fts ? "semantic+keyword" : r.vec ? "semantic" : "keyword",
-          created_at: row.created_at,
-          tags: row.tags,
-        };
-      })
-      .sort((a, b) => b.score - a.score)
-      .slice(0, k);
+      .sort((a, b) => b.score - a.score || b.row.created_at - a.row.created_at)
+      .slice(0, k)
+      .map(({ row, score, semantic, keyword }) => ({
+        id: row.id,
+        kind: row.kind,
+        title: row.title,
+        snippet: snippet(row.body),
+        score: Number(score.toFixed(4)),
+        matched: semantic && keyword ? "semantic+keyword" : semantic ? "semantic" : "keyword",
+        created: isoDate(row.created_at),
+        created_at: row.created_at,
+        tags: row.tags,
+      }));
 
-    return ok({ query, count: results.length, results });
+    return ok({
+      query,
+      ...(embedded.vector ? {} : { note: `Keyword search only. ${embedded.reason}` }),
+      count: results.length,
+      results,
+    });
   },
 };

@@ -10,6 +10,7 @@ import { join } from "node:path";
 import { MemoryStore } from "./db.js";
 import { recordTool } from "./tools/record.js";
 import { searchTool } from "./tools/search.js";
+import { getTool } from "./tools/get.js";
 import { recentTool } from "./tools/recent.js";
 import { linkEvidenceTool } from "./tools/link_evidence.js";
 import { updateTool } from "./tools/update.js";
@@ -63,6 +64,11 @@ async function main() {
   console.error("   ->", JSON.stringify(found, null, 2));
   if (found.results[0]?.id !== rec1.id) {
     throw new Error("search did not rank the OOM incident first");
+  }
+
+  const full = payload(await getTool.handler({ id: rec1.id }, ctx));
+  if (!full.body.endsWith("also warm the cache.")) {
+    throw new Error("get did not return the full text");
   }
 
   console.error("4) search with kind_filter");

@@ -1,10 +1,12 @@
 /**
- * SQLite storage + sqlite-vec vector index.
+ * SQLite storage + sqlite-vec vector index + FTS5 keyword index.
  *
- * Two tables:
  *   - memory_entries: the durable records (plain table)
  *   - memory_vec:     a vec0 virtual table holding one 384-dim embedding per entry,
  *                     configured with cosine distance so KNN `distance` is cosine distance.
+ *                     An entry can lack its vector for a while, see entriesWithoutVector().
+ *   - memory_fts:     an FTS5 table; the rowid is the entry id. The text goes in
+ *                     through ftsText().
  */
 import { homedir } from "node:os";
 import { mkdirSync } from "node:fs";
@@ -28,6 +30,9 @@ export interface EntryFilter {
   kind?: string;
   tags?: string[];
 }
+
+/** PRAGMA user_version. 1: the FTS index holds ftsText() instead of the plain text. */
+const SCHEMA_VERSION = 1;
 
 export function defaultDbPath(): string {
   if (process.env.RECALL_DB_PATH) return process.env.RECALL_DB_PATH;
@@ -73,32 +78,41 @@ export class MemoryStore {
       CREATE VIRTUAL TABLE IF NOT EXISTS memory_fts USING fts5(title, body);
     `);
 
-    // Backfill FTS for databases created before this index existed.
-    const ftsCount = (
-      this.db.prepare(`SELECT count(*) AS n FROM memory_fts`).get() as { n: number }
-    ).n;
-    const entryCount = (
-      this.db.prepare(`SELECT count(*) AS n FROM memory_entries`).get() as { n: number }
-    ).n;
-    if (ftsCount === 0 && entryCount > 0) {
-      const rows = this.db
-        .prepare(`SELECT id, title, body FROM memory_entries`)
-        .all() as Array<{ id: number; title: string; body: string }>;
-      const stmt = this.db.prepare(
-        `INSERT INTO memory_fts (rowid, title, body) VALUES (?, ?, ?)`
-      );
-      const tx = this.db.transaction(() => {
-        for (const r of rows) stmt.run(r.id, r.title, r.body);
-      });
-      tx();
-    }
+    // Databases from before version 1 have no FTS rows, or rows with the plain text.
+    this.db
+      .transaction(() => {
+        // Read inside the transaction: another server may start at the same time.
+        const version = this.db.pragma("user_version", { simple: true }) as number;
+        if (version >= SCHEMA_VERSION) return;
+        this.db.exec(`DELETE FROM memory_fts`);
+        const rows = this.db
+          .prepare(`SELECT id, title, body FROM memory_entries`)
+          .all() as Array<{ id: number; title: string; body: string }>;
+        for (const r of rows) this.indexText(r.id, r.title, r.body);
+        this.db.pragma(`user_version = ${SCHEMA_VERSION}`);
+      })
+      .immediate();
   }
 
-  /** Insert an entry and its embedding atomically; returns the new row id. */
-  insert(
-    entry: Omit<MemoryRow, "id">,
-    embedding: Float32Array
-  ): number {
+  private indexText(id: number, title: string, body: string): void {
+    this.db
+      .prepare(`INSERT INTO memory_fts (rowid, title, body) VALUES (?, ?, ?)`)
+      .run(id, ftsText(title), ftsText(body));
+  }
+
+  private indexVector(id: number, embedding: Float32Array): void {
+    // sqlite-vec's vec0 requires the primary key bound as a BigInt.
+    this.db
+      .prepare(`INSERT INTO memory_vec (entry_id, embedding) VALUES (?, ?)`)
+      .run(BigInt(id), vecToBlob(embedding));
+  }
+
+  /**
+   * Insert an entry and its embedding atomically; returns the new row id.
+   * Without an embedding, only the keyword search finds the entry until
+   * addVector() is called.
+   */
+  insert(entry: Omit<MemoryRow, "id">, embedding: Float32Array | null): number {
     const tx = this.db.transaction(() => {
       const info = this.db
         .prepare(
@@ -114,16 +128,45 @@ export class MemoryStore {
           created_at: entry.created_at,
         });
       const id = Number(info.lastInsertRowid);
-      // sqlite-vec's vec0 requires the primary key bound as a BigInt.
-      this.db
-        .prepare(`INSERT INTO memory_vec (entry_id, embedding) VALUES (?, ?)`)
-        .run(BigInt(id), vecToBlob(embedding));
-      this.db
-        .prepare(`INSERT INTO memory_fts (rowid, title, body) VALUES (?, ?, ?)`)
-        .run(id, entry.title, entry.body);
+      if (embedding) this.indexVector(id, embedding);
+      this.indexText(id, entry.title, entry.body);
       return id;
     });
-    return tx();
+    return tx.immediate();
+  }
+
+  /** Entries that were stored or changed while the model was not ready. */
+  entriesWithoutVector(): MemoryRow[] {
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM memory_entries WHERE id NOT IN (SELECT entry_id FROM memory_vec) ORDER BY id`
+      )
+      .all() as RawRow[];
+    return rows.map(hydrate);
+  }
+
+  /** Add the missing vector of `row`, unless the entry has changed or got one since. */
+  addVector(row: MemoryRow, embedding: Float32Array): void {
+    this.db
+      .transaction(() => {
+        const current = this.getById(row.id);
+        if (!current || current.title !== row.title || current.body !== row.body) return;
+        const has = this.db.prepare(`SELECT 1 FROM memory_vec WHERE entry_id = ?`).get(row.id);
+        if (!has) this.indexVector(row.id, embedding);
+      })
+      .immediate();
+  }
+
+  /** The entry with exactly this title and body (and kind, if given), or null. */
+  findSameText(title: string, body: string, kind?: string): MemoryRow | null {
+    const row = this.db
+      .prepare(
+        `SELECT * FROM memory_entries
+          WHERE title = @title AND body = @body AND (@kind IS NULL OR kind = @kind)
+          LIMIT 1`
+      )
+      .get({ title, body, kind: kind ?? null }) as RawRow | undefined;
+    return row ? hydrate(row) : null;
   }
 
   getById(id: number): MemoryRow | null {
@@ -182,6 +225,14 @@ export class MemoryStore {
     return results;
   }
 
+  /** Cosine distance between a vector and an entry; null if the entry has no vector. */
+  distanceTo(embedding: Float32Array, id: number): number | null {
+    const row = this.db
+      .prepare(`SELECT vec_distance_cosine(embedding, ?) AS d FROM memory_vec WHERE entry_id = ?`)
+      .get(vecToBlob(embedding), id) as { d: number } | undefined;
+    return row ? row.d : null;
+  }
+
   updateEvidenceUrls(id: number, urls: string[]): void {
     this.db
       .prepare(`UPDATE memory_entries SET evidence_urls = ? WHERE id = ?`)
@@ -190,13 +241,14 @@ export class MemoryStore {
 
   /**
    * Update an existing entry's fields. Only provided columns change. When a new
-   * embedding is supplied (because title/body changed), the vector row is replaced.
+   * embedding is supplied (because title/body changed), the vector row is replaced;
+   * null removes the old vector, for a text that could not be embedded yet.
    * Returns the updated row, or null if no entry with that id exists.
    */
   update(
     id: number,
     fields: Partial<Pick<MemoryRow, "kind" | "title" | "body" | "tags" | "evidence_urls">>,
-    embedding?: Float32Array
+    embedding?: Float32Array | null
   ): MemoryRow | null {
     const tx = this.db.transaction(() => {
       const existing = this.getById(id);
@@ -230,25 +282,21 @@ export class MemoryStore {
           .run(params);
       }
 
-      if (embedding) {
+      if (embedding !== undefined) {
         this.db.prepare(`DELETE FROM memory_vec WHERE entry_id = ?`).run(id);
-        this.db
-          .prepare(`INSERT INTO memory_vec (entry_id, embedding) VALUES (?, ?)`)
-          .run(BigInt(id), vecToBlob(embedding));
+        if (embedding) this.indexVector(id, embedding);
       }
 
       // Keep the FTS index in sync when searchable text changed.
       if (fields.title !== undefined || fields.body !== undefined) {
         const updated = this.getById(id)!;
         this.db.prepare(`DELETE FROM memory_fts WHERE rowid = ?`).run(id);
-        this.db
-          .prepare(`INSERT INTO memory_fts (rowid, title, body) VALUES (?, ?, ?)`)
-          .run(id, updated.title, updated.body);
+        this.indexText(id, updated.title, updated.body);
       }
 
       return this.getById(id);
     });
-    return tx();
+    return tx.immediate();
   }
 
   /** Delete an entry and its vector + FTS rows. Returns true if a row was removed. */
@@ -259,7 +307,7 @@ export class MemoryStore {
       const info = this.db.prepare(`DELETE FROM memory_entries WHERE id = ?`).run(id);
       return info.changes > 0;
     });
-    return tx();
+    return tx.immediate();
   }
 
   /** Keyword search via FTS5. Returns ids ranked best-first (lower bm25 = better). */
@@ -338,14 +386,35 @@ function filterParams(filter?: EntryFilter): { kind: string | null; tags: string
   return { kind: filter?.kind || null, tags: JSON.stringify(filter?.tags ?? []) };
 }
 
-/** Turn a free-text query into a safe FTS5 MATCH expression (OR of quoted terms). */
+/**
+ * Chinese, Japanese and Korean text. FTS5 splits text at spaces and punctuation,
+ * so it would store a whole Chinese sentence as one word.
+ */
+const CJK = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u;
+const CJK_CHAR = new RegExp(CJK.source, "gu");
+const CJK_RUN = new RegExp(`${CJK.source}+`, "gu");
+
+/** The text as it goes into the FTS index: each CJK character is a word of its own. */
+function ftsText(text: string): string {
+  return text.replace(CJK_CHAR, " $& ");
+}
+
+/**
+ * Turn a free-text query into a safe FTS5 MATCH expression (OR of quoted terms).
+ * CJK text becomes pairs of neighbouring characters: 连接池 -> "连 接" OR "接 池".
+ */
 function buildFtsQuery(query: string): string | null {
-  const terms = query
-    .toLowerCase()
-    .split(/[^a-z0-9_]+/i)
-    .filter((t) => t.length > 1)
-    .map((t) => `"${t.replace(/"/g, '""')}"`);
-  return terms.length > 0 ? terms.join(" OR ") : null;
+  const terms = new Set<string>();
+  for (const [run] of query.matchAll(CJK_RUN)) {
+    const chars = [...run];
+    if (chars.length === 1) terms.add(chars[0]);
+    for (let i = 0; i + 1 < chars.length; i++) terms.add(`${chars[i]} ${chars[i + 1]}`);
+  }
+  const rest = query.toLowerCase().replace(CJK_RUN, " ");
+  for (const [word] of rest.matchAll(/[\p{L}\p{M}\p{N}_]+/gu)) {
+    if (word.length > 1) terms.add(word);
+  }
+  return terms.size > 0 ? [...terms].map((t) => `"${t}"`).join(" OR ") : null;
 }
 
 interface RawRow {

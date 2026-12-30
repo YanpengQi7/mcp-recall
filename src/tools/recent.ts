@@ -1,15 +1,11 @@
 import { z } from "zod";
-import { ok, type ToolDef } from "./types.js";
-
-function snippet(body: string, n = 200): string {
-  const flat = body.replace(/\s+/g, " ").trim();
-  return flat.length <= n ? flat : flat.slice(0, n) + "…";
-}
+import { isoDate, ok, snippet, type ToolDef } from "./types.js";
 
 export const recentTool: ToolDef = {
   name: "recent",
   description:
-    "Lists the most recently recorded memories, newest first. Use this for time-based recall (\"what was that thing I noted the other day?\") rather than semantic matching.",
+    "Lists the most recently recorded memories, newest first. Use this for time-based recall (\"what was that thing I noted the other day?\") rather than semantic matching. Long texts are cut; use `get` for the full text.",
+  annotations: { readOnlyHint: true, openWorldHint: false },
   inputShape: {
     k: z.number().int().positive().max(100).optional().describe("How many to return (default 10)."),
     kind_filter: z.string().optional().describe("Only return entries with this exact kind."),
@@ -25,6 +21,7 @@ export const recentTool: ToolDef = {
         kind: r.kind,
         title: r.title,
         snippet: snippet(r.body),
+        created: isoDate(r.created_at),
         created_at: r.created_at,
         tags: r.tags,
       })),

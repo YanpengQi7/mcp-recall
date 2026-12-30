@@ -1,12 +1,14 @@
 import { z } from "zod";
-import { embed } from "../embeddings.js";
+import { tryEmbed } from "../embeddings.js";
 import { bodyFromStructured } from "./structured.js";
+import { PENDING_NOTE, vectorsMissing } from "./vectors.js";
 import { ok, type ToolDef } from "./types.js";
 
 export const updateTool: ToolDef = {
   name: "update",
   description:
     "Revises an existing memory entry in place. Only the fields you pass are changed; omit a field to leave it as-is. If title or body changes, the embedding is recomputed so future search stays accurate. The same pattern-level / de-identification discipline as `record` applies to any text you write.",
+  annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: false },
   inputShape: {
     id: z.number().int().positive().describe("The id of the entry to update."),
     kind: z.string().min(1).optional().describe("New free-text category."),
@@ -58,14 +60,21 @@ export const updateTool: ToolDef = {
     // Recompute embedding if the searchable text (title or body) changed.
     const titleChanged = fields.title !== undefined && fields.title !== existing.title;
     const bodyChanged = fields.body !== undefined && fields.body !== existing.body;
-    let embedding;
+    let embedding: Float32Array | null | undefined;
     if (titleChanged || bodyChanged) {
       const title = fields.title ?? existing.title;
       const body = fields.body ?? existing.body;
-      embedding = await embed(`${title}\n\n${body}`);
+      embedding = (await tryEmbed(`${title}\n\n${body}`)).vector;
     }
 
     const updated = store.update(id, fields, embedding);
-    return ok({ updated: true, reembedded: Boolean(embedding), entry: updated });
+    if (!updated) throw new Error(`No memory entry with id ${id}.`);
+    if (embedding === null) vectorsMissing(store);
+    return ok({
+      updated: true,
+      reembedded: Boolean(embedding),
+      ...(embedding === null ? { note: PENDING_NOTE } : {}),
+      entry: updated,
+    });
   },
 };

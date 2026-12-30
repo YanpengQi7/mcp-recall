@@ -33,6 +33,7 @@ export async function runImport(store: MemoryStore): Promise<void> {
   const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
   let imported = 0;
   let skipped = 0;
+  let present = 0;
   for await (const line of rl) {
     const trimmed = line.trim();
     if (!trimmed) continue;
@@ -49,6 +50,10 @@ export async function runImport(store: MemoryStore): Promise<void> {
       console.error(`[import] skipped line missing kind/title/body`);
       continue;
     }
+    if (store.findSameText(row.title, row.body, row.kind)) {
+      present++;
+      continue;
+    }
     const embedding = await embed(`${row.title}\n\n${row.body}`);
     store.insert(
       {
@@ -63,5 +68,5 @@ export async function runImport(store: MemoryStore): Promise<void> {
     );
     imported++;
   }
-  console.error(`[import] imported ${imported} entr${imported === 1 ? "y" : "ies"}, skipped ${skipped}`);
+  console.error(`[import] imported ${imported} entr${imported === 1 ? "y" : "ies"}, already stored ${present}, skipped ${skipped}`);
 }

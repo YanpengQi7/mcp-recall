@@ -1,13 +1,17 @@
 import { z } from "zod";
-import { embed } from "../embeddings.js";
+import { tryEmbed } from "../embeddings.js";
 import { bodyFromStructured } from "./structured.js";
-import { ok, type ToolDef } from "./types.js";
+import { isoDate, ok, type ToolDef } from "./types.js";
+import { PENDING_NOTE, addMissingVectors, vectorsMissing } from "./vectors.js";
 
-// Cosine distance below this means "almost the same text" (~0.92+ similarity).
-// This catches repeats, not rewordings. With this model, 12 reworded pairs measured
-// 0.12 to 0.36 and 12 pairs of different notes measured 0.05 to 0.53, so a higher
-// limit would refuse notes that should be kept.
-const DEDUP_DISTANCE = 0.08;
+// Cosine distance below this means "almost the same text": `record` refuses it.
+// Rewordings of one lesson and notes about different things overlap above this
+// limit, so a higher one would refuse notes that should be kept.
+const REFUSE_DISTANCE = 0.08;
+// Up to here an entry may be the same lesson in other words. It is stored, and the
+// answer names the older entries, so that the assistant can compare them.
+const SIMILAR_DISTANCE = 0.4;
+const MAX_SIMILAR = 3;
 
 const DESCRIPTION = `Records a memory entry for later semantic recall.
 
@@ -23,6 +27,7 @@ Example transformation:
 export const recordTool: ToolDef = {
   name: "record",
   description: DESCRIPTION,
+  annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
   inputShape: {
     kind: z
       .string()
@@ -74,34 +79,58 @@ export const recordTool: ToolDef = {
       throw new Error("`body` is required (or provide `structured` to generate it).");
     }
 
-    const embedding = await embed(`${title}\n\n${body}`);
+    const refuse = (similar_entry: object) =>
+      ok({
+        recorded: false,
+        reason: "near_duplicate",
+        similar_entry,
+        suggestion:
+          "A very similar entry already exists. Consider calling `update` on it, or re-call `record` with force:true to store a separate entry.",
+      });
 
-    // Near-duplicate guard: if a very similar memory already exists, don't bloat
-    // the store — surface it so the caller can `update` it instead (or `force`).
     if (!force) {
-      const nearest = store.knn(embedding, 1)[0];
-      if (nearest && nearest.distance <= DEDUP_DISTANCE) {
-        return ok({
-          recorded: false,
-          reason: "near_duplicate",
-          similar_entry: {
-            id: nearest.row.id,
-            kind: nearest.row.kind,
-            title: nearest.row.title,
-            distance: Number(nearest.distance.toFixed(4)),
-          },
-          suggestion:
-            "A very similar entry already exists. Consider calling `update` on it, or re-call `record` with force:true to store a separate entry.",
-        });
-      }
+      const same = store.findSameText(title, body);
+      if (same) return refuse({ id: same.id, kind: same.kind, title: same.title, distance: 0 });
+    }
+
+    const { vector } = await tryEmbed(`${title}\n\n${body}`);
+
+    let similar: Array<{ id: number; kind: string; title: string; created: string; distance: number }> = [];
+    if (vector) {
+      await addMissingVectors(store);
+      similar = store
+        .knn(vector, MAX_SIMILAR)
+        .filter((hit) => hit.distance <= SIMILAR_DISTANCE)
+        .map(({ row, distance }) => ({
+          id: row.id,
+          kind: row.kind,
+          title: row.title,
+          created: isoDate(row.created_at),
+          distance: Number(distance.toFixed(4)),
+        }));
+      if (!force && similar[0]?.distance <= REFUSE_DISTANCE) return refuse(similar[0]);
     }
 
     const created_at = Math.floor(Date.now() / 1000);
-    const id = store.insert(
-      { kind, title, body, tags, evidence_urls, created_at },
-      embedding
-    );
+    const id = store.insert({ kind, title, body, tags, evidence_urls, created_at }, vector);
+    if (!vector) vectorsMissing(store);
 
-    return ok({ recorded: true, id, kind, title, tags, evidence_urls, created_at });
+    return ok({
+      recorded: true,
+      id,
+      kind,
+      title,
+      tags,
+      evidence_urls,
+      created_at,
+      ...(vector ? {} : { note: PENDING_NOTE }),
+      ...(similar.length > 0
+        ? {
+            similar_entries: similar,
+            suggestion:
+              "Stored. These older entries are close. If one of them is the same lesson, tell the user, and offer to merge: `update` the older entry and `delete` this one.",
+          }
+        : {}),
+    });
   },
 };
