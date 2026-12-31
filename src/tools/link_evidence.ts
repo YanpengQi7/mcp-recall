@@ -12,20 +12,10 @@ export const linkEvidenceTool: ToolDef = {
   },
   async handler(args, { store }) {
     const entryId: number = args.entry_id;
-    const url: string = args.url;
-
-    const row = store.getById(entryId);
-    if (!row) {
+    const result = store.addEvidenceUrl(entryId, args.url);
+    if (!result) {
       throw new Error(`No memory entry with id ${entryId}.`);
     }
-
-    const urls = row.evidence_urls.slice();
-    const added = !urls.includes(url);
-    if (added) {
-      urls.push(url);
-      store.updateEvidenceUrls(entryId, urls);
-    }
-
-    return ok({ id: entryId, evidence_urls: urls, added });
+    return ok({ id: entryId, evidence_urls: result.urls, added: result.added });
   },
 };

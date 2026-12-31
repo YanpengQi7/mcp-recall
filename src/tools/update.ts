@@ -7,7 +7,7 @@ import { ok, type ToolDef } from "./types.js";
 export const updateTool: ToolDef = {
   name: "update",
   description:
-    "Revises an existing memory entry in place. Only the fields you pass are changed; omit a field to leave it as-is. If title or body changes, the embedding is recomputed so future search stays accurate. The same pattern-level / de-identification discipline as `record` applies to any text you write.",
+    "Revises an existing memory entry in place. Only the fields you pass are changed; omit a field to leave it as-is. The answer holds the old values in `previous`, so a mistake can be put back. If title or body changes, the embedding is recomputed so future search stays accurate. The same pattern-level / de-identification discipline as `record` applies to any text you write.",
   annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: false },
   inputShape: {
     id: z.number().int().positive().describe("The id of the entry to update."),
@@ -22,7 +22,7 @@ export const updateTool: ToolDef = {
     structured: z
       .record(z.string(), z.unknown())
       .optional()
-      .describe("Structured fields; if `body` is omitted, the new body is built from these."),
+      .describe("Structured fields; if `body` is omitted, the new body is built from these alone. It replaces the whole old body, so pass every section you want to keep."),
   },
   async handler(args, { store }) {
     const id: number = args.id;
@@ -67,14 +67,20 @@ export const updateTool: ToolDef = {
       embedding = (await tryEmbed(`${title}\n\n${body}`)).vector;
     }
 
+    // Read again: the entry can have changed while the text was embedded.
+    const old = store.getById(id);
     const updated = store.update(id, fields, embedding);
-    if (!updated) throw new Error(`No memory entry with id ${id}.`);
+    if (!old || !updated) throw new Error(`No memory entry with id ${id}.`);
+    const previous = Object.fromEntries(
+      Object.keys(fields).map((name) => [name, old[name as keyof typeof fields]])
+    );
     if (embedding === null) vectorsMissing(store);
     return ok({
       updated: true,
       reembedded: Boolean(embedding),
       ...(embedding === null ? { note: PENDING_NOTE } : {}),
       entry: updated,
+      previous,
     });
   },
 };

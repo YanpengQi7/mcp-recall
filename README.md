@@ -81,7 +81,7 @@ To check the installation without Claude Code, run `npm run smoke`. It uses all 
 | `search(query, k=5, kind_filter?, tags_filter?)` | Search by meaning and keyword. Returns the first 200 characters of each entry, its date and its score. `tags_filter` needs **all** given tags. |
 | `get(id)` | One entry with its full text and links. |
 | `record(kind, title, body?, tags?, evidence_urls?, structured?, force?)` | Store an entry. `structured` is a dict such as `{symptom, root_cause, fix}`; without a `body`, the body is made from it. |
-| `update(id, ...)` | Change only the fields you pass. |
+| `update(id, ...)` | Change only the fields you pass. The answer holds their old values, so that Claude can put them back. A new `body` or `structured` replaces the whole text. |
 | `link_evidence(entry_id, url)` | Attach a PR, dashboard or ticket. |
 | `recent(k=10, kind_filter?)` | Newest entries first. |
 | `stats()` | Number of entries, by kind, with the oldest and newest date. |

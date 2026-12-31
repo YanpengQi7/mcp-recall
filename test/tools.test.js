@@ -3,6 +3,7 @@ import { afterEach, beforeEach, test } from "node:test";
 import { MemoryStore } from "../dist/db.js";
 import { EMBEDDING_DIM, ModelNotReady, setEmbedder } from "../dist/embeddings.js";
 import { getTool } from "../dist/tools/get.js";
+import { linkEvidenceTool } from "../dist/tools/link_evidence.js";
 import { recordTool } from "../dist/tools/record.js";
 import { searchTool } from "../dist/tools/search.js";
 import { updateTool } from "../dist/tools/update.js";
@@ -227,4 +228,54 @@ test("the dedup limit is a cosine distance of 0.08", async () => {
   assert.equal(await record("first"), true);
   assert.equal(await record("near"), false);
   assert.equal(await record("far"), true);
+});
+
+test("lists and objects in `structured` are stored as text", async () => {
+  const { id } = await call(recordTool, {
+    kind: "incident",
+    title: "Disk full",
+    structured: {
+      symptom: "Writes failed.",
+      timeline: ["10:00 alert", "10:05 slot dropped"],
+      fix: { now: "drop the slot", later: { max_slot_wal_keep_size: "10GB" } },
+      retries: 0,
+      follow_up: [],
+      owner: null,
+    },
+  });
+  assert.equal(
+    (await call(getTool, { id })).body,
+    `## Symptom
+Writes failed.
+
+## Timeline
+- 10:00 alert
+- 10:05 slot dropped
+
+## Fix
+- now: drop the slot
+- later: {"max_slot_wal_keep_size":"10GB"}
+
+## Retries
+0`
+  );
+});
+
+test("update returns the old values of the fields it changed", async () => {
+  const id = await insert({ title: "Disk full", body: "## Symptom\nWrites failed.", tags: ["db"] });
+  const updated = await call(updateTool, { id, structured: { fix: "Drop the slot." } });
+  assert.equal(updated.entry.body, "## Fix\nDrop the slot.");
+  assert.deepEqual(updated.previous, { body: "## Symptom\nWrites failed." });
+});
+
+test("link_evidence adds a URL once", async () => {
+  const id = await insert({ title: "Disk full" });
+  const link = (url) => call(linkEvidenceTool, { entry_id: id, url });
+  assert.equal((await link("https://example.com/1")).added, true);
+  assert.equal((await link("https://example.com/1")).added, false);
+  assert.deepEqual((await link("https://example.com/2")).evidence_urls, [
+    "https://example.com/1",
+    "https://example.com/2",
+  ]);
+  await assert.rejects(call(linkEvidenceTool, { entry_id: 999, url: "x" }), /No memory entry with id 999/);
 });

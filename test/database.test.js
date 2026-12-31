@@ -8,6 +8,7 @@ import { fileURLToPath } from "node:url";
 import Database from "better-sqlite3";
 import * as sqliteVec from "sqlite-vec";
 import { MemoryStore } from "../dist/db.js";
+import { linkEvidenceTool } from "../dist/tools/link_evidence.js";
 import { fakeEmbed } from "./fake-embedder.js";
 
 let dir;
@@ -86,4 +87,33 @@ test("import skips entries that are already stored", () => {
   const exported = run("export").stdout;
   assert.equal(exported.trim().split("\n").length, 3);
   assert.match(run("import", exported).stderr, /imported 0 entries, already stored 3, skipped 0/);
+});
+
+test("two servers that link evidence at the same time lose no URL", async () => {
+  const path = join(dir, "memory.db");
+  const store = new MemoryStore(path);
+  const entry = { kind: "note", title: "a", body: "b", tags: [], evidence_urls: [], created_at: 1700000000 };
+  const id = store.insert(entry, null);
+  const other = new Database(path, { timeout: 0 });
+  const otherLinks = () =>
+    other.prepare(`UPDATE memory_entries SET evidence_urls = '["https://example.com/other"]' WHERE id = ?`).run(id);
+
+  // The other server writes right after this one has read the entry.
+  let locked = false;
+  const read = store.getById.bind(store);
+  store.getById = (rowId) => {
+    const row = read(rowId);
+    try {
+      otherLinks();
+    } catch (err) {
+      assert.equal(err.code, "SQLITE_BUSY");
+      locked = true; // it has to wait, and then reads the new list
+    }
+    return row;
+  };
+  await linkEvidenceTool.handler({ entry_id: id, url: "https://example.com/mine" }, { store });
+  assert.ok(locked, "the other server could write between the read and the write");
+  assert.deepEqual(read(id).evidence_urls, ["https://example.com/mine"]);
+  other.close();
+  store.close();
 });
