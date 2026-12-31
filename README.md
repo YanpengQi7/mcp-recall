@@ -1,5 +1,7 @@
 # mcp-recall
 
+> **No longer developed.** Claude Code now has its own memory, which is enough for most people. The code still works, and you may use or fork it.
+
 **Incident and runbook memory for Claude Code.** Tell Claude what broke and what fixed it. Months later, in any project, Claude finds that note again when you describe the symptom, even in other words.
 
 It is a small [MCP](https://modelcontextprotocol.io) server. Your notes are in one SQLite file on your machine, and the embedding model runs locally. No API key and no account.
@@ -72,7 +74,7 @@ To check the installation without Claude Code, run `npm run smoke`. It uses all 
 > [!IMPORTANT]
 > **The server does not filter secrets.** It stores the text it receives. The tool description tells Claude to remove customer IDs, personal data, internal host names, secrets and other specifics first, and to show you the result. This is an instruction to the model, not a check in the code, so read the text before you confirm.
 >
-> - Raw: `shopper-api-prod-us-west-2 OOM at 3am, customer abc123 lost order`
+> - Raw: `checkout-prod-1 OOM at 3am, customer abc123 lost order`
 > - Recorded: `Service OOM during overnight low-traffic window — root cause was cache TTL misconfig, not load. Lesson: pre-deploy load tests should also warm cache.`
 >
 > The database is not encrypted.

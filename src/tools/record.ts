@@ -22,7 +22,7 @@ const DESCRIPTION = `Records a memory entry for later semantic recall.
 3. Show the rewritten version to the user and ask for confirmation before calling.
 
 Example transformation:
-- Raw: "shopper-api-prod-us-west-2 OOM at 3am, customer abc123 lost order"
+- Raw: "checkout-prod-1 OOM at 3am, customer abc123 lost order"
 - Recorded: "Service OOM during overnight low-traffic window — root cause was cache TTL misconfig, not load. Lesson: pre-deploy load tests should also warm cache."`;
 
 export const recordTool: ToolDef = {
