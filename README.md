@@ -44,6 +44,9 @@ claude mcp add --scope user recall -- node "$PWD/dist/index.js"
 
 `--scope user` makes the memory available in all your projects. Without it, Claude Code adds the server only to the current folder. The npm packages contain the native binaries, so no install script is needed; without `--ignore-scripts`, npm calls `node-gyp`, and the install fails if Python is missing.
 
+> [!WARNING]
+> **Do not install this from npm.** It is not published there. The npm package named `mcp-recall` is a different tool by another author, so `npx mcp-recall` and `npm install mcp-recall` give you that one. It also uses the folder `~/.local/share/mcp-recall/` and the variable `RECALL_DB_PATH`. If you use both, set `RECALL_DB_PATH` only in the config of this server, not in your shell profile.
+
 Then start a new Claude Code session and try it:
 
 1. *"Record an incident: checkout pods were OOMKilled every night. The cache had no size limit. Fix: bound the cache."* Claude shows you the text it wants to store. Confirm it.
@@ -131,7 +134,7 @@ All are environment variables. Pass them with `claude mcp add --scope user recal
 
 | Variable | Default | |
 |---|---|---|
-| `RECALL_DB_PATH` | `~/.local/share/mcp-recall/memory.db` | The database file |
+| `RECALL_DB_PATH` | `~/.local/share/mcp-recall/memory.db` | The database file. Use a full path or one that starts with `~/`. A relative path gives each project its own database. |
 | `RECALL_MODEL_CACHE` | inside `node_modules` | Where the model is stored. Set it to keep the model after `npm ci`. |
 | `RECALL_MODEL_HOST` | `https://huggingface.co` | A mirror with the same paths, if you cannot reach Hugging Face |
 | `RECALL_MODEL_WAIT_MS` | `20000` | How long a tool call waits for the model |
@@ -140,6 +143,8 @@ All are environment variables. Pass them with `claude mcp add --scope user recal
 ## Upgrade
 
 Close all Claude Code sessions, then run `git pull`, `npm install --ignore-scripts` and `npm run build`. Existing databases keep working: the first start rebuilds the keyword index, and your entries and vectors stay as they are.
+
+If you had set `RECALL_DB_PATH` to a path that starts with `~/`, older versions could create a folder with the name `~` in each project and put the database there. Now `~` is your home folder. If notes are missing, look for such a folder, and move them with `export` and `import`.
 
 If your database is from before the change to `@huggingface/transformers` (December 2026), its vectors differ a little from new ones (cosine similarity 0.988 or more in a test with 58 texts). To recompute them, export the database and import it into a new file.
 

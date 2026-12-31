@@ -56,9 +56,10 @@ const INSTRUCTIONS = `Long-term notes of this user, shared by all projects: inci
 
 async function main(): Promise<void> {
   const dbPath = defaultDbPath();
+  // Before the file is opened, so that an error about it comes with its path.
+  console.error(`[mcp-recall] using database at ${dbPath}`);
   const store = new MemoryStore(dbPath);
   const ctx: ToolContext = { store };
-  console.error(`[mcp-recall] using database at ${dbPath}`);
 
   // CLI subcommands (export/import) run instead of the MCP server.
   const sub = process.argv[2];

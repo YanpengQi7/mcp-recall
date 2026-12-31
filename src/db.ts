@@ -14,6 +14,7 @@ import { dirname, join } from "node:path";
 import Database from "better-sqlite3";
 import * as sqliteVec from "sqlite-vec";
 import { EMBEDDING_DIM } from "./embeddings.js";
+import { expandHome } from "./paths.js";
 
 export interface MemoryRow {
   id: number;
@@ -35,7 +36,7 @@ export interface EntryFilter {
 const SCHEMA_VERSION = 1;
 
 export function defaultDbPath(): string {
-  if (process.env.RECALL_DB_PATH) return process.env.RECALL_DB_PATH;
+  if (process.env.RECALL_DB_PATH) return expandHome(process.env.RECALL_DB_PATH);
   return join(homedir(), ".local", "share", "mcp-recall", "memory.db");
 }
 

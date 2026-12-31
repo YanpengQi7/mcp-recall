@@ -12,6 +12,7 @@
  * it: `tryEmbed` gives up after a limit, and the tools go on without a vector.
  */
 import { env, pipeline, type FeatureExtractionPipeline } from "@huggingface/transformers";
+import { expandHome } from "./paths.js";
 
 export const EMBEDDING_DIM = 384;
 const MODEL_ID = "Xenova/all-MiniLM-L6-v2";
@@ -27,7 +28,7 @@ const RETRY_MS = 60_000;
 // The cache is inside the installed package unless RECALL_MODEL_CACHE is set.
 env.allowLocalModels = false;
 if (process.env.RECALL_MODEL_CACHE) {
-  env.cacheDir = process.env.RECALL_MODEL_CACHE;
+  env.cacheDir = expandHome(process.env.RECALL_MODEL_CACHE);
 }
 if (process.env.RECALL_MODEL_HOST) {
   env.remoteHost = process.env.RECALL_MODEL_HOST.replace(/\/*$/, "/");
