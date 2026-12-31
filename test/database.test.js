@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -235,6 +235,22 @@ test("the server names a database that an older version left in a folder named ~
   rmSync(join(project, "~"), { recursive: true });
   symlinkSync(home, join(project, "~"), "junction");
   assert.deepEqual(await warnings(), [undefined, undefined, undefined]);
+});
+
+test("processes that open a new database at the same time all succeed", async () => {
+  const path = join(dir, "memory.db");
+  const code = `
+    const { MemoryStore } = await import(${JSON.stringify(new URL("../dist/db.js", import.meta.url).href)});
+    while (Date.now() < ${Date.now() + 1500});
+    for (let i = 0; i < 20; i++) new MemoryStore(${JSON.stringify(path)} + i).close();`;
+  const run = () =>
+    new Promise((resolve) => {
+      const child = spawn(process.execPath, ["--input-type=module", "-e", code]);
+      let stderr = "";
+      child.stderr.on("data", (data) => (stderr += data));
+      child.on("close", () => resolve(stderr));
+    });
+  assert.deepEqual(await Promise.all([run(), run(), run()]), ["", "", ""]);
 });
 
 test("two servers that update one entry at the same time leave the vector of the stored text", async () => {

@@ -62,9 +62,27 @@ export class MemoryStore {
   constructor(dbPath: string = defaultDbPath()) {
     mkdirSync(dirname(dbPath), { recursive: true });
     this.db = new Database(dbPath);
-    this.db.pragma("journal_mode = WAL");
+    this.useWal();
     sqliteVec.load(this.db);
     this.migrate();
+  }
+
+  /**
+   * SQLite does not wait for a lock here, as it does elsewhere. Without the wait, one of two
+   * sessions that start at the same time on a new file would have no memory.
+   */
+  private useWal(): void {
+    const end = Date.now() + 5000;
+    for (;;) {
+      try {
+        this.db.pragma("journal_mode = WAL");
+        return;
+      } catch (err) {
+        const busy = err instanceof Database.SqliteError && err.code.startsWith("SQLITE_BUSY");
+        if (!busy || Date.now() > end) throw err;
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20); // sleep 20 ms
+      }
+    }
   }
 
   private migrate(): void {
