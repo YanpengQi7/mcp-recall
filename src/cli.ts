@@ -21,7 +21,8 @@ import { addMissingVectors } from "./tools/vectors.js";
 type ExportRow = Omit<MemoryRow, "id">;
 
 export async function runExport(store: MemoryStore): Promise<void> {
-  for (const e of store.allEntries()) {
+  const { entries, problem } = store.allEntries();
+  for (const e of entries) {
     const row: ExportRow = {
       kind: e.kind,
       title: e.title,
@@ -31,6 +32,10 @@ export async function runExport(store: MemoryStore): Promise<void> {
       created_at: e.created_at,
     };
     process.stdout.write(JSON.stringify(row) + "\n");
+  }
+  if (problem) {
+    console.error(`[export] ${problem} All that can be read is in the output: ${entries.length} entr${entries.length === 1 ? "y" : "ies"}.`);
+    process.exitCode = 1;
   }
 }
 

@@ -74,7 +74,7 @@ test("a database path that starts with ~ is in the home folder", () => {
 });
 
 /** Runs `mcp-recall <command>` on memory.db in `dir`. */
-function cli(command, input, { fake = true, env = {}, cwd } = {}) {
+function cli(command, input, { fake = true, env = {}, cwd, status = 0 } = {}) {
   const result = spawnSync(
     process.execPath,
     [
@@ -84,7 +84,7 @@ function cli(command, input, { fake = true, env = {}, cwd } = {}) {
     ],
     { input, cwd, encoding: "utf8", env: { ...process.env, RECALL_DB_PATH: join(dir, "memory.db"), ...env } }
   );
-  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.status, status, result.stderr);
   return result;
 }
 
@@ -352,4 +352,31 @@ test("rebuild changes nothing when the notes themselves are damaged", async () =
   assert.deepEqual(schema(), before);
   assert.equal(store.getById(1).body, "one");
   store.close();
+});
+
+test("export saves the readable notes of a damaged file, and names the others", () => {
+  const path = join(dir, "memory.db");
+  const line = (i) => JSON.stringify({ kind: "tip", title: `note ${i}`, body: "x".repeat(300), created_at: 1700000000 - i });
+  cli("import", Array.from({ length: 100 }, (_, i) => line(i + 1)).join("\n"));
+  const all = cli("export");
+  assert.equal(all.stdout.split("\n").length, 101);
+
+  const db = new Database(path);
+  const { rootpage } = db.prepare("SELECT rootpage FROM sqlite_master WHERE name = 'memory_entries'").get();
+  const size = db.pragma("page_size", { simple: true });
+  db.close();
+  const file = readFileSync(path);
+  // The root page is a list of the pages with the rows. Damage the page in the middle of it.
+  const root = file.subarray((rootpage - 1) * size, rootpage * size);
+  assert.equal(root[0], 5);
+  const cell = root.readUInt16BE(12 + 2 * Math.floor(root.readUInt16BE(3) / 2));
+  file.fill(0, (root.readUInt32BE(cell) - 1) * size, root.readUInt32BE(cell) * size);
+  writeFileSync(path, file);
+
+  const saved = cli("export", "", { status: 1 });
+  const titles = saved.stdout.trim().split("\n").map((text) => JSON.parse(text).title);
+  const lost = saved.stderr.match(/could not be read: ([\d, ]+)\./)[1].split(", ").map((id) => `note ${id}`);
+  assert.ok(lost.length > 0 && lost.length < 20, saved.stderr);
+  assert.equal(new Set([...titles, ...lost]).size, 100);
+  assert.equal(titles.length + lost.length, 100);
 });

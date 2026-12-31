@@ -174,7 +174,7 @@ The two search indexes are made from the notes, and are stored apart from them i
 RECALL_DB_PATH=/path/to/memory.db node dist/index.js rebuild
 ```
 
-This first copies the file to `memory.db.before-rebuild-<number>`; delete the copy when all is well. The notes are only read, and if their table is damaged too, nothing is changed. Then `export` is the way to save what can be read. Without the model, search is by keyword until the server can load it. The space of the old indexes stays in the file.
+This first copies the file to `memory.db.before-rebuild-<number>`; delete the copy when all is well. The notes are only read, and if their table is damaged too, nothing is changed. Then run `export`: it writes all entries that can still be read, and names the others. `import` them into a new file. Without the model, search is by keyword until the server can load it. The space of the old indexes stays in the file.
 
 ## Data model
 

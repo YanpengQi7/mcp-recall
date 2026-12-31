@@ -154,7 +154,7 @@ export class MemoryStore {
         .transaction(() => {
           const check = this.db.pragma("integrity_check(memory_entries)", { simple: true });
           if (check !== "ok") {
-            throw new Error(`The table with the notes is damaged too, so nothing was changed: ${check}`);
+            throw new Error(`The table with the notes is damaged too, so nothing was changed. Run "export" to save all entries that can be read. SQLite says: ${check}`);
           }
           const before = notes();
           this.db.pragma("writable_schema = ON");
@@ -505,12 +505,58 @@ export class MemoryStore {
     return { total, by_kind, earliest: range.earliest, latest: range.latest };
   }
 
-  /** All entries oldest-first, for export. */
-  allEntries(): MemoryRow[] {
-    const rows = this.db
-      .prepare(`SELECT * FROM memory_entries ORDER BY created_at ASC, id ASC`)
-      .all() as RawRow[];
-    return rows.map(hydrate);
+  /**
+   * All entries oldest-first, for export. From a damaged file it returns every entry that can
+   * still be read, and in `problem` which ones are missing.
+   */
+  allEntries(): { entries: MemoryRow[]; problem: string | null } {
+    const rows = new Map<number, RawRow>();
+    /** Returns false if the damage stopped it. What it read before that counts. */
+    const read = <T>(use: (row: T) => void, sql: string, ...params: unknown[]): boolean => {
+      try {
+        for (const row of this.db.prepare(sql).iterate(...params)) use(row as T);
+        return true;
+      } catch (err) {
+        if (err instanceof Database.SqliteError && err.code.startsWith("SQLITE_CORRUPT")) return false;
+        throw err;
+      }
+    };
+    const keep = (row: RawRow) => void rows.set(row.id, row);
+    const missing = new Set<number>();
+    // One transaction, so that a note which another server adds meanwhile does not look damaged.
+    // It ends with ROLLBACK, because COMMIT fails after a read of a damaged page.
+    let intact: boolean;
+    this.db.exec("BEGIN");
+    try {
+      // Not through idx_created: a damaged index can leave out entries without an error.
+      intact = read(keep, `SELECT * FROM memory_entries NOT INDEXED ORDER BY created_at, id`);
+      if (!intact) {
+        read(keep, `SELECT * FROM memory_entries NOT INDEXED ORDER BY id`);
+        read(keep, `SELECT * FROM memory_entries NOT INDEXED ORDER BY id DESC`);
+      }
+      // The entries behind a damaged page are found through the ids in the two indexes.
+      for (const index of ["idx_kind", "idx_created"]) {
+        const check = ({ id }: { id: number }) => void (rows.has(id) || missing.add(id));
+        read(check, `SELECT id FROM memory_entries INDEXED BY ${index}`);
+      }
+      for (const id of missing) {
+        read(keep, `SELECT * FROM memory_entries WHERE id = ?`, id);
+        if (rows.has(id)) missing.delete(id);
+      }
+    } finally {
+      if (this.db.inTransaction) this.db.exec("ROLLBACK");
+    }
+    const entries = [...rows.values()];
+    if (!intact) entries.sort((a, b) => a.id - b.id);
+    const ids = [...missing].sort((a, b) => a - b).join(", ");
+    return {
+      entries: entries.map(hydrate),
+      problem:
+        intact && !ids
+          ? null
+          : `${this.db.name} is damaged. ` +
+            (ids ? `The entries with these ids could not be read: ${ids}.` : "Some entries can be missing."),
+    };
   }
 
   close(): void {
