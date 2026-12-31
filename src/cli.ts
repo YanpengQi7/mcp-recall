@@ -12,7 +12,6 @@
  * (they're recomputed on import, keeping files small and portable across
  * machines).
  */
-import { createInterface } from "node:readline";
 import { MemoryStore } from "./db.js";
 import { embed, warmup } from "./embeddings.js";
 import type { MemoryRow } from "./db.js";
@@ -35,15 +34,29 @@ export async function runExport(store: MemoryStore): Promise<void> {
   }
 }
 
+/**
+ * The lines of stdin. readline is not used: since Node 24 it also ends a line at U+2028 and
+ * U+2029. JSON does not escape them, so a note that has one would be cut and not imported.
+ */
+async function* stdinLines(): AsyncGenerator<string> {
+  let rest = "";
+  for await (const chunk of process.stdin.setEncoding("utf8")) {
+    const lines = (chunk as string).split(/[\r\n]/);
+    lines[0] = rest + lines[0];
+    rest = lines.pop()!;
+    yield* lines;
+  }
+  yield rest;
+}
+
 export async function runImport(store: MemoryStore): Promise<void> {
-  const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
   let imported = 0;
   let skipped = 0;
   let present = 0;
   let withoutVector = 0;
   let indexProblem: string | null = null;
   let model: Promise<boolean> | undefined;
-  for await (const line of rl) {
+  for await (const line of stdinLines()) {
     const trimmed = line.trim();
     if (!trimmed) continue;
     let row: unknown;

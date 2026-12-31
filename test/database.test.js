@@ -206,6 +206,12 @@ async function serve({ env = {}, cwd } = {}) {
   };
 }
 
+test("a note with a Unicode line separator survives export and import", () => {
+  const line = JSON.stringify({ kind: "tip", title: "a\u2028b", body: "one\u2029two\r\nthree", tags: ["c\u2028d"], evidence_urls: [], created_at: 1700000000 });
+  assert.match(cli("import", `${line}\r\n\r\n${line}`).stderr, /imported 1 entry, already stored 1, skipped 0/);
+  assert.equal(cli("export").stdout, line + "\n");
+});
+
 test("the server names a database that an older version left in a folder named ~", async () => {
   const home = join(dir, "home");
   const project = join(dir, "project");
