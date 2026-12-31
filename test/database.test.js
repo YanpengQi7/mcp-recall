@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, test } from "node:test";
@@ -63,8 +63,16 @@ for (const withFts of [true, false]) {
   });
 }
 
+test("a database path that starts with ~ is in the home folder", () => {
+  const home = join(dir, "home");
+  const env = { RECALL_DB_PATH: "~/notes/memory.db", HOME: home, USERPROFILE: home };
+  cli("import", JSON.stringify({ kind: "tip", title: "a", body: "one" }), { cwd: dir, env });
+  assert.ok(existsSync(join(home, "notes", "memory.db")));
+  assert.ok(!existsSync(join(dir, "~")));
+});
+
 /** Runs `mcp-recall <command>` on memory.db in `dir`. */
-function cli(command, input, { fake = true, env = {} } = {}) {
+function cli(command, input, { fake = true, env = {}, cwd } = {}) {
   const result = spawnSync(
     process.execPath,
     [
@@ -72,7 +80,7 @@ function cli(command, input, { fake = true, env = {} } = {}) {
       fileURLToPath(new URL("../dist/index.js", import.meta.url)),
       command,
     ],
-    { input, encoding: "utf8", env: { ...process.env, RECALL_DB_PATH: join(dir, "memory.db"), ...env } }
+    { input, cwd, encoding: "utf8", env: { ...process.env, RECALL_DB_PATH: join(dir, "memory.db"), ...env } }
   );
   assert.equal(result.status, 0, result.stderr);
   return result;
