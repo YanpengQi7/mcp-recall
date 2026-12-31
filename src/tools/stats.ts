@@ -1,4 +1,4 @@
-import { ok, type ToolDef } from "./types.js";
+import { isoTime, ok, type ToolDef } from "./types.js";
 
 export const statsTool: ToolDef = {
   name: "stats",
@@ -13,8 +13,8 @@ export const statsTool: ToolDef = {
       by_kind: s.by_kind,
       earliest: s.earliest,
       latest: s.latest,
-      earliest_iso: s.earliest ? new Date(s.earliest * 1000).toISOString() : null,
-      latest_iso: s.latest ? new Date(s.latest * 1000).toISOString() : null,
+      earliest_iso: isoTime(s.earliest),
+      latest_iso: isoTime(s.latest),
     });
   },
 };

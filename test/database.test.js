@@ -63,30 +63,65 @@ for (const withFts of [true, false]) {
   });
 }
 
+/** Runs `mcp-recall <command>` on memory.db in `dir`. */
+function cli(command, input, { fake = true, env = {} } = {}) {
+  const result = spawnSync(
+    process.execPath,
+    [
+      ...(fake ? ["--import", new URL("./fake-embedder.js", import.meta.url).href] : []),
+      fileURLToPath(new URL("../dist/index.js", import.meta.url)),
+      command,
+    ],
+    { input, encoding: "utf8", env: { ...process.env, RECALL_DB_PATH: join(dir, "memory.db"), ...env } }
+  );
+  assert.equal(result.status, 0, result.stderr);
+  return result;
+}
+
 test("import skips entries that are already stored", () => {
   const lines = [
     { kind: "tip", title: "a", body: "one", tags: ["x"], created_at: 1700000000 },
     { kind: "tip", title: "a", body: "two" },
     { kind: "note", title: "a", body: "one" },
   ].map((row) => JSON.stringify(row) + "\n");
-  const run = (command, input) => {
-    const result = spawnSync(
-      process.execPath,
-      [
-        "--import",
-        new URL("./fake-embedder.js", import.meta.url).href,
-        fileURLToPath(new URL("../dist/index.js", import.meta.url)),
-        command,
-      ],
-      { input, encoding: "utf8", env: { ...process.env, RECALL_DB_PATH: join(dir, "memory.db") } }
-    );
-    assert.equal(result.status, 0, result.stderr);
-    return result;
-  };
-  assert.match(run("import", lines.join("")).stderr, /imported 3 entries, already stored 0, skipped 0/);
-  const exported = run("export").stdout;
+  assert.match(cli("import", lines.join("")).stderr, /imported 3 entries, already stored 0, skipped 0/);
+  const exported = cli("export").stdout;
   assert.equal(exported.trim().split("\n").length, 3);
-  assert.match(run("import", exported).stderr, /imported 0 entries, already stored 3, skipped 0/);
+  assert.match(cli("import", exported).stderr, /imported 0 entries, already stored 3, skipped 0/);
+});
+
+test("import skips bad lines and stores the good ones", () => {
+  const good = { kind: "tip", title: "a", body: "one" };
+  const lines = [
+    null,
+    { ...good, body: { text: "one" } },
+    { ...good, tags: "x" },
+    { ...good, created_at: "yesterday" },
+    good,
+  ].map((row) => JSON.stringify(row) + "\n");
+  assert.match(cli("import", lines.join("")).stderr, /imported 1 entry, already stored 0, skipped 4/);
+});
+
+test("import reads a date as text, in seconds or in milliseconds", () => {
+  const dates = ["2026-01-01", "2026-01-01T00:00:00Z", 1767225600, 1767225600000];
+  const lines = dates.map((created_at, i) => JSON.stringify({ kind: "tip", title: `t${i}`, body: "x", created_at }) + "\n");
+  cli("import", lines.join(""));
+  const exported = cli("export").stdout.trim().split("\n").map((line) => JSON.parse(line).created_at);
+  assert.deepEqual(exported, dates.map(() => 1767225600));
+});
+
+test("import stores the entries when the model cannot be loaded", () => {
+  const lines = ["one", "two"].map((title) => JSON.stringify({ kind: "tip", title, body: "x" }) + "\n");
+  const { stderr } = cli("import", lines.join(""), {
+    fake: false,
+    // Nothing listens on port 1, so the connection is refused at once.
+    env: { RECALL_MODEL_HOST: "http://127.0.0.1:1", RECALL_MODEL_CACHE: join(dir, "model") },
+  });
+  assert.match(stderr, /imported 2 entries, already stored 0, skipped 0/);
+  assert.match(stderr, /2 of them only by keyword for now/);
+  const store = new MemoryStore(join(dir, "memory.db"));
+  assert.equal(store.entriesWithoutVector().length, 2);
+  store.close();
 });
 
 test("two servers that link evidence at the same time lose no URL", async () => {

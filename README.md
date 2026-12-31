@@ -150,7 +150,7 @@ node dist/index.js export > memories.jsonl     # one JSON object per line, witho
 node dist/index.js import < memories.jsonl     # adds to the store
 ```
 
-Import skips entries that are already stored with the same kind, title and text, so you can import the same file again. If you changed an entry on one machine, import adds the changed version as a new entry. Both commands use `RECALL_DB_PATH`.
+Import skips entries that are already stored with the same kind, title and text, so you can import the same file again. A line that is not a valid entry is skipped and named. Import also works when the model cannot be loaded: the vectors are added later. If you changed an entry on one machine, import adds the changed version as a new entry. Both commands use `RECALL_DB_PATH`.
 
 You can also copy `memory.db`, but close Claude Code first. While a server is running, new entries can be in `memory.db-wal`, and the copy can be incomplete.
 
