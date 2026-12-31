@@ -281,6 +281,23 @@ test("record and update say that `structured` is not stored next to `body`", asy
   assert.equal((await call(recordTool, { kind: "tip", title: "x", body: "y", structured: {} })).warning, undefined);
 });
 
+test("a vector for another text than the stored one is replaced", async () => {
+  const id = await insert({ title: "alpha", body: "one" });
+  let interfere = () => store.update(id, { title: "beta" });
+  setEmbedder(async (text) => {
+    interfere?.();
+    interfere = null;
+    return fakeEmbed(text);
+  });
+  // The title is the one that was read, so this call puts it back.
+  const updated = await call(updateTool, { id, title: "alpha", kind: "tip", body: "two" });
+  assert.deepEqual(updated.previous, { kind: "note", title: "beta", body: "one" });
+  interfere = () => store.update(id, { title: "gamma" });
+  await call(updateTool, { id, body: "three" });
+  assert.equal(store.getById(id).title, "gamma");
+  assert.ok(store.distanceTo(await fakeEmbed("gamma\n\nthree"), id) < 1e-6);
+});
+
 test("link_evidence adds a URL once", async () => {
   const id = await insert({ title: "Disk full" });
   const link = (url) => call(linkEvidenceTool, { entry_id: id, url });

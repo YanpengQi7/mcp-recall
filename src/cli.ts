@@ -4,6 +4,10 @@
  *   node dist/index.js export > memories.jsonl
  *   node dist/index.js import < memories.jsonl
  *
+ * and for making the search indexes again from the notes:
+ *
+ *   node dist/index.js rebuild
+ *
  * The export format is JSON Lines — one entry per line, embeddings omitted
  * (they're recomputed on import, keeping files small and portable across
  * machines).
@@ -13,6 +17,7 @@ import { MemoryStore } from "./db.js";
 import { embed, warmup } from "./embeddings.js";
 import type { MemoryRow } from "./db.js";
 import { isoDate } from "./tools/types.js";
+import { addMissingVectors } from "./tools/vectors.js";
 
 type ExportRow = Omit<MemoryRow, "id">;
 
@@ -36,6 +41,7 @@ export async function runImport(store: MemoryStore): Promise<void> {
   let skipped = 0;
   let present = 0;
   let withoutVector = 0;
+  let indexProblem: string | null = null;
   let model: Promise<boolean> | undefined;
   for await (const line of rl) {
     const trimmed = line.trim();
@@ -87,6 +93,7 @@ export async function runImport(store: MemoryStore): Promise<void> {
       },
       embedding
     );
+    indexProblem = store.indexProblem ?? indexProblem;
     imported++;
   }
   console.error(`[import] imported ${imported} entr${imported === 1 ? "y" : "ies"}, already stored ${present}, skipped ${skipped}`);
@@ -95,6 +102,24 @@ export async function runImport(store: MemoryStore): Promise<void> {
       `[import] ${withoutVector} of them only by keyword for now: the server adds the vectors when it can load the model`
     );
   }
+  if (indexProblem) console.error(`[import] ${indexProblem}`);
+}
+
+export async function runRebuild(store: MemoryStore): Promise<void> {
+  const backup = `${store.db.name}.before-rebuild-${Date.now()}`;
+  await store.rebuildIndexes(backup);
+  const { total } = store.stats();
+  console.error(`[rebuild] new keyword index for ${total} entr${total === 1 ? "y" : "ies"}. The file as it was before: ${backup}`);
+  try {
+    await warmup();
+  } catch (err) {
+    console.error("[rebuild] the embedding model could not be loaded:", err);
+    console.error("[rebuild] search is only by keyword for now: the server adds the vectors when it can load the model");
+    return;
+  }
+  const problem = await addMissingVectors(store);
+  if (problem) throw new Error(problem);
+  console.error("[rebuild] all entries have new vectors");
 }
 
 type ImportRow = Pick<ExportRow, "kind" | "title" | "body"> & Partial<ExportRow>;

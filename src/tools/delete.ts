@@ -15,6 +15,6 @@ export const deleteTool: ToolDef = {
     if (!deleted) {
       throw new Error(`No memory entry with id ${id}.`);
     }
-    return ok({ deleted: true, id });
+    return ok({ deleted: true, id, ...(store.indexProblem ? { note: store.indexProblem } : {}) });
   },
 };

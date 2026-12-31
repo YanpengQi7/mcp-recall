@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { tryEmbed } from "../embeddings.js";
 import { STRUCTURED_IGNORED, bodyFromStructured, hasFields } from "./structured.js";
-import { PENDING_NOTE, vectorsMissing } from "./vectors.js";
+import { PENDING_NOTE, addMissingVectors, vectorsMissing } from "./vectors.js";
 import { ok, type ToolDef } from "./types.js";
 
 export const updateTool: ToolDef = {
@@ -60,27 +60,37 @@ export const updateTool: ToolDef = {
     // Recompute embedding if the searchable text (title or body) changed.
     const titleChanged = fields.title !== undefined && fields.title !== existing.title;
     const bodyChanged = fields.body !== undefined && fields.body !== existing.body;
-    let embedding: Float32Array | null | undefined;
+    let pending = false;
+    let embedded: { title: string; body: string; vector: Float32Array } | null = null;
     if (titleChanged || bodyChanged) {
       const title = fields.title ?? existing.title;
       const body = fields.body ?? existing.body;
-      embedding = (await tryEmbed(`${title}\n\n${body}`)).vector;
+      const { vector } = await tryEmbed(`${title}\n\n${body}`);
+      if (vector) embedded = { title, body, vector };
+      else pending = true;
     }
 
-    // Read again: the entry can have changed while the text was embedded.
-    const old = store.getById(id);
-    const updated = store.update(id, fields, embedding);
-    if (!old || !updated) throw new Error(`No memory entry with id ${id}.`);
+    // The entry can have changed while the text was embedded, so `before` can differ from `existing`.
+    const result = store.update(id, fields, embedded);
+    if (!result) throw new Error(`No memory entry with id ${id}.`);
+    const { before, after } = result;
     const previous = Object.fromEntries(
-      Object.keys(fields).map((name) => [name, old[name as keyof typeof fields]])
+      Object.keys(fields).map((name) => [name, before[name as keyof typeof fields]])
     );
-    if (embedding === null) vectorsMissing(store);
+    let problem = store.indexProblem;
+    if (pending || problem) vectorsMissing(store);
+    else if (after.title !== (embedded ?? before).title || after.body !== (embedded ?? before).body) {
+      // Another server changed the entry in between, so the vector was not for the text that is there now.
+      vectorsMissing(store);
+      problem = await addMissingVectors(store);
+    }
+    const note = problem ? `Stored. ${problem}` : pending ? PENDING_NOTE : null;
     return ok({
       updated: true,
-      reembedded: Boolean(embedding),
-      ...(embedding === null ? { note: PENDING_NOTE } : {}),
+      reembedded: embedded !== null && !problem,
+      ...(note ? { note } : {}),
       ...(args.body !== undefined && hasFields(args.structured) ? { warning: STRUCTURED_IGNORED } : {}),
-      entry: updated,
+      entry: after,
       previous,
     });
   },

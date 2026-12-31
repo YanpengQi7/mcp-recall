@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, test } from "node:test";
@@ -235,4 +235,99 @@ test("the server names a database that an older version left in a folder named ~
   rmSync(join(project, "~"), { recursive: true });
   symlinkSync(home, join(project, "~"), "junction");
   assert.deepEqual(await warnings(), [undefined, undefined, undefined]);
+});
+
+test("two servers that update one entry at the same time leave the vector of the stored text", async () => {
+  const env = { FAKE_EMBED_MS: "300" };
+  const servers = await Promise.all([serve({ env }), serve({ env })]);
+  try {
+    const { id } = await servers[0].call("record", { kind: "tip", title: "old title", body: "old body" });
+    await Promise.all([
+      servers[0].call("update", { id, title: "alpha beta" }),
+      servers[1].call("update", { id, body: "gamma delta" }),
+    ]);
+  } finally {
+    await Promise.all(servers.map((server) => server.close()));
+  }
+  const store = new MemoryStore(join(dir, "memory.db"));
+  const { title, body } = store.getById(1);
+  assert.deepEqual([title, body], ["alpha beta", "gamma delta"]);
+  assert.ok(store.distanceTo(await fakeEmbed(`${title}\n\n${body}`), 1) < 1e-6);
+  store.close();
+});
+
+/** Overwrites the first page of one table, as a broken disk could do. */
+function damage(path, table) {
+  const db = new Database(path);
+  const { rootpage } = db.prepare("SELECT rootpage FROM sqlite_master WHERE name = ?").get(table);
+  const size = db.pragma("page_size", { simple: true });
+  db.pragma("wal_checkpoint(TRUNCATE)");
+  db.close();
+  const file = readFileSync(path);
+  file.fill(0, (rootpage - 1) * size, rootpage * size);
+  writeFileSync(path, file);
+}
+
+for (const [table, matched] of [
+  ["memory_vec_chunks", "keyword"],
+  ["memory_vec_rowids", "semantic+keyword"],
+  ["memory_vec_vector_chunks00", "keyword"],
+  ["memory_fts_data", "semantic"],
+]) {
+  test(`notes can be found, stored and changed while ${table} is damaged, and rebuild repairs it`, async () => {
+    const path = join(dir, "memory.db");
+    const first = new MemoryStore(path);
+    // More than the 30 candidates of each search, so that "queue stuck" is found by keyword only.
+    const others = Array.from({ length: 40 }, () => "disk full");
+    for (const title of ["disk full", "cache cold", "queue stuck", ...others]) {
+      const entry = { kind: "tip", title, body: "x", tags: [], evidence_urls: [], created_at: 1700000000 };
+      first.insert(entry, await fakeEmbed(`${title}\n\nx`));
+    }
+    first.close();
+    damage(path, table);
+
+    const server = await serve();
+    try {
+      const found = await server.call("search", { query: "disk full" });
+      assert.deepEqual([found.results[0].title, found.results[0].matched], ["disk full", matched]);
+      assert.match(found.note, /search index in .*memory\.db is damaged.*rebuild/);
+      const both = await server.call("search", { query: "disk full disk full stuck" });
+      assert.deepEqual([both.error, both.count], [undefined, 5]);
+      const saved = await server.call("record", { kind: "tip", title: "node drained", body: "y" });
+      assert.equal(saved.recorded, true);
+      assert.match(saved.note, /^Stored\. The search index .* is damaged/);
+      const updated = await server.call("update", { id: 2, body: "warm it" });
+      assert.match(updated.note, /^Stored\. The search index .* is damaged/);
+      assert.equal((await server.call("delete", { id: 3 })).deleted, true);
+
+      // The server stays open during the rebuild.
+      const before = cli("export").stdout;
+      assert.match(cli("rebuild", "").stderr, /all entries have new vectors/);
+      assert.equal(cli("export").stdout, before);
+      assert.equal(before.trim().split("\n").length, 43);
+      assert.ok(readdirSync(dir).some((name) => name.startsWith("memory.db.before-rebuild-")));
+      for (const [query, id] of [["warm it", 2], ["node drained", saved.id]]) {
+        const again = await server.call("search", { query });
+        assert.equal(again.note, undefined);
+        assert.deepEqual([again.results[0].id, again.results[0].matched], [id, "semantic+keyword"]);
+      }
+      const next = await server.call("record", { kind: "tip", title: "last one", body: "z" });
+      assert.deepEqual([next.id, next.note], [saved.id + 1, undefined]);
+    } finally {
+      await server.close();
+    }
+  });
+}
+
+test("rebuild changes nothing when the notes themselves are damaged", async () => {
+  const path = join(dir, "memory.db");
+  cli("import", JSON.stringify({ kind: "tip", title: "a", body: "one" }));
+  damage(path, "idx_kind");
+  const store = new MemoryStore(path);
+  const schema = () => store.db.prepare("SELECT * FROM sqlite_master").all();
+  const before = schema();
+  await assert.rejects(store.rebuildIndexes(join(dir, "copy.db")), /nothing was changed/);
+  assert.deepEqual(schema(), before);
+  assert.equal(store.getById(1).body, "one");
+  store.close();
 });

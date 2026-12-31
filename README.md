@@ -153,7 +153,7 @@ RECALL_DB_PATH="$PWD/~/notes/memory.db" node /path/to/mcp-recall/dist/index.js e
 RECALL_DB_PATH="$HOME/notes/memory.db" node /path/to/mcp-recall/dist/index.js import < old-notes.jsonl
 ```
 
-If your database is from before the change to `@huggingface/transformers` (December 2026), its vectors differ a little from new ones (cosine similarity 0.988 or more in a test with 58 texts). To recompute them, export the database and import it into a new file.
+If your database is from before the change to `@huggingface/transformers` (December 2026), its vectors differ a little from new ones (cosine similarity 0.988 or more in a test with 58 texts). To recompute them, run `rebuild` (see below). It also repairs entries that two sessions changed at the same moment: until December 2026, such an entry could keep the vector of another text.
 
 ## Backup and sync
 
@@ -165,6 +165,16 @@ node dist/index.js import < memories.jsonl     # adds to the store
 Import skips entries that are already stored with the same kind, title and text, so you can import the same file again. A line that is not a valid entry is skipped and named. A date that cannot be read is kept as it is. Import also works when the model cannot be loaded: the vectors are added later. If you changed an entry on one machine, import adds the changed version as a new entry. Both commands use `RECALL_DB_PATH`.
 
 You can also copy `memory.db`, but close Claude Code first. While a server is running, new entries can be in `memory.db-wal`, and the copy can be incomplete.
+
+### When the search index is damaged
+
+The two search indexes are made from the notes, and are stored apart from them in the same file. If one is damaged, for example by a disk error, you can still read, record, change and delete notes, and the other kind of search goes on. The tools then say that the index is damaged, and where. To make both indexes again:
+
+```bash
+RECALL_DB_PATH=/path/to/memory.db node dist/index.js rebuild
+```
+
+This first copies the file to `memory.db.before-rebuild-<number>`; delete the copy when all is well. The notes are only read, and if their table is damaged too, nothing is changed. Then `export` is the way to save what can be read. Without the model, search is by keyword until the server can load it. The space of the old indexes stays in the file.
 
 ## Data model
 

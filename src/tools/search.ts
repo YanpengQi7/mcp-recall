@@ -1,5 +1,5 @@
 import { z } from "zod";
-import type { EntryFilter } from "../db.js";
+import { IndexDamaged, type EntryFilter } from "../db.js";
 import { tryEmbed } from "../embeddings.js";
 import { isoDate, ok, snippet, type ToolDef } from "./types.js";
 import { addMissingVectors } from "./vectors.js";
@@ -32,21 +32,36 @@ export const searchTool: ToolDef = {
     const filter: EntryFilter = { kind: args.kind_filter, tags: args.tags_filter };
 
     const embedded = await tryEmbed(query);
-    if (embedded.vector) await addMissingVectors(store);
+    let problem = embedded.vector ? await addMissingVectors(store) : null;
+    /** Runs one search. With a damaged index it finds nothing, and the other one goes on. */
+    const search = <T>(run: () => T[]): T[] | null => {
+      try {
+        return run();
+      } catch (err) {
+        if (!(err instanceof IndexDamaged)) throw err;
+        problem = err.message;
+        return null;
+      }
+    };
 
     // Both queries apply the filter before they cut to the pool size, so a
     // match is found however many other entries score better.
     const pool = Math.max(30, k * 3);
     const found = new Map<number, { score: number; semantic: boolean; keyword: boolean }>();
-    if (embedded.vector) {
-      for (const hit of store.knn(embedded.vector, pool, filter)) {
+    let vector = embedded.vector;
+    if (vector) {
+      const near = vector;
+      const hits = search(() => store.knn(near, pool, filter));
+      if (!hits) vector = null;
+      for (const hit of hits ?? []) {
         found.set(hit.row.id, { score: 1 - hit.distance, semantic: true, keyword: false });
       }
     }
-    for (const hit of store.ftsSearch(query, pool, filter)) {
+    for (const hit of search(() => store.ftsSearch(query, pool, filter)) ?? []) {
       let entry = found.get(hit.id);
       if (!entry) {
-        const distance = embedded.vector ? store.distanceTo(embedded.vector, hit.id) : null;
+        const near = vector;
+        const distance = near ? (search(() => [store.distanceTo(near, hit.id)])?.[0] ?? null) : null;
         entry = { score: distance === null ? 0 : 1 - distance, semantic: false, keyword: false };
         found.set(hit.id, entry);
       }
@@ -72,9 +87,11 @@ export const searchTool: ToolDef = {
         tags: row.tags,
       }));
 
+    const reasons = [vector ? null : "Keyword search only.", embedded.vector ? null : embedded.reason, problem];
+    const note = reasons.filter(Boolean).join(" ");
     return ok({
       query,
-      ...(embedded.vector ? {} : { note: `Keyword search only. ${embedded.reason}` }),
+      ...(note ? { note } : {}),
       ...(warning ? { warning } : {}),
       count: results.length,
       results,

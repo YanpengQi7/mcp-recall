@@ -11,6 +11,7 @@
 import { homedir } from "node:os";
 import { mkdirSync } from "node:fs";
 import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import Database from "better-sqlite3";
 import * as sqliteVec from "sqlite-vec";
 import { EMBEDDING_DIM } from "./embeddings.js";
@@ -35,6 +36,19 @@ export interface EntryFilter {
 /** PRAGMA user_version. 1: the FTS index holds ftsText() instead of the plain text. */
 const SCHEMA_VERSION = 1;
 
+const CLI_PATH = fileURLToPath(new URL("./index.js", import.meta.url));
+
+/** The two search indexes with their internal tables. All of it can be made again from memory_entries. */
+const INDEX_TABLES = [
+  ...["", "_info", "_chunks", "_rowids", "_vector_chunks00"].map((part) => `memory_vec${part}`),
+  ...["", "_data", "_idx", "_content", "_docsize", "_config"].map((part) => `memory_fts${part}`),
+];
+
+type IndexName = "vectors" | "words";
+
+/** A search index cannot be read or written. The message says how to rebuild it. */
+export class IndexDamaged extends Error {}
+
 export function defaultDbPath(): string {
   if (process.env.RECALL_DB_PATH) return expandHome(process.env.RECALL_DB_PATH);
   return join(homedir(), ".local", "share", "mcp-recall", "memory.db");
@@ -42,6 +56,8 @@ export function defaultDbPath(): string {
 
 export class MemoryStore {
   readonly db: Database.Database;
+  /** Set by insert(), update() and delete(): the note is saved, but an index could not follow. */
+  indexProblem: string | null = null;
 
   constructor(dbPath: string = defaultDbPath()) {
     mkdirSync(dirname(dbPath), { recursive: true });
@@ -66,6 +82,22 @@ export class MemoryStore {
       CREATE INDEX IF NOT EXISTS idx_created ON memory_entries(created_at);
     `);
 
+    this.createIndexes();
+
+    // Databases from before version 1 have no FTS rows, or rows with the plain text.
+    this.db
+      .transaction(() => {
+        // Read inside the transaction: another server may start at the same time.
+        const version = this.db.pragma("user_version", { simple: true }) as number;
+        if (version >= SCHEMA_VERSION) return;
+        this.db.exec(`DELETE FROM memory_fts`);
+        this.indexAllTexts();
+        this.db.pragma(`user_version = ${SCHEMA_VERSION}`);
+      })
+      .immediate();
+  }
+
+  private createIndexes(): void {
     this.db.exec(`
       CREATE VIRTUAL TABLE IF NOT EXISTS memory_vec USING vec0(
         entry_id INTEGER PRIMARY KEY,
@@ -78,21 +110,99 @@ export class MemoryStore {
     this.db.exec(`
       CREATE VIRTUAL TABLE IF NOT EXISTS memory_fts USING fts5(title, body);
     `);
+  }
 
-    // Databases from before version 1 have no FTS rows, or rows with the plain text.
-    this.db
-      .transaction(() => {
-        // Read inside the transaction: another server may start at the same time.
-        const version = this.db.pragma("user_version", { simple: true }) as number;
-        if (version >= SCHEMA_VERSION) return;
-        this.db.exec(`DELETE FROM memory_fts`);
-        const rows = this.db
-          .prepare(`SELECT id, title, body FROM memory_entries`)
-          .all() as Array<{ id: number; title: string; body: string }>;
-        for (const r of rows) this.indexText(r.id, r.title, r.body);
-        this.db.pragma(`user_version = ${SCHEMA_VERSION}`);
-      })
-      .immediate();
+  private indexAllTexts(): void {
+    const rows = this.db
+      .prepare(`SELECT id, title, body FROM memory_entries`)
+      .all() as Array<{ id: number; title: string; body: string }>;
+    for (const r of rows) this.indexText(r.id, r.title, r.body);
+  }
+
+  /**
+   * Replace both search indexes by new ones; the vectors are then missing, see
+   * entriesWithoutVector(). The notes are only read. The file is copied to `backupPath` first.
+   *
+   * DROP TABLE is not used: it fails on a damaged index, and it could mark a page as free
+   * that belongs to a note. The old tables are only taken out of the schema, so their
+   * pages stay in the file unused. One transaction, so other servers can stay open.
+   */
+  async rebuildIndexes(backupPath: string): Promise<void> {
+    await this.db.backup(backupPath);
+    const notes = () => JSON.stringify(this.db.prepare(`SELECT * FROM memory_entries ORDER BY id`).all());
+    this.db.unsafeMode(true); // allows a change of the schema table
+    try {
+      this.db
+        .transaction(() => {
+          const check = this.db.pragma("integrity_check(memory_entries)", { simple: true });
+          if (check !== "ok") {
+            throw new Error(`The table with the notes is damaged too, so nothing was changed: ${check}`);
+          }
+          const before = notes();
+          this.db.pragma("writable_schema = ON");
+          this.db
+            .prepare(`DELETE FROM sqlite_master WHERE tbl_name IN (SELECT value FROM json_each(?))`)
+            .run(JSON.stringify(INDEX_TABLES));
+          this.db.pragma("writable_schema = RESET");
+          this.createIndexes();
+          this.indexAllTexts();
+          if (notes() !== before) throw new Error("The notes would have changed, so nothing was changed.");
+        })
+        .immediate();
+    } finally {
+      this.db.pragma("writable_schema = OFF");
+      this.db.unsafeMode(false);
+    }
+  }
+
+  /** The error to report if `err` means a damaged index; null for a full disk, a lock and so on. */
+  private indexDamage(err: unknown): IndexDamaged | null {
+    if (!(err instanceof Database.SqliteError)) return null;
+    if (!/^SQLITE_(ERROR|CORRUPT|CONSTRAINT)/.test(err.code)) return null;
+    return new IndexDamaged(
+      `The search index in ${this.db.name} is damaged (${err.message}). The notes themselves are in another table. ` +
+        `To make a new index from them, run \`node "${CLI_PATH}" rebuild\` with RECALL_DB_PATH set to that file.`
+    );
+  }
+
+  /** Use an index. A damaged one throws IndexDamaged. */
+  private useIndex<T>(work: () => T): T {
+    try {
+      return work();
+    } catch (err) {
+      throw this.indexDamage(err) ?? err;
+    }
+  }
+
+  /**
+   * Run a change of a note in one transaction. `work` changes each index through its
+   * argument. If an index is damaged, the change is made again without that index, because
+   * a damaged index must not stop the note; indexProblem then says so.
+   */
+  private changeNote<T>(work: (change: (index: IndexName, run: () => void) => void) => T): T {
+    this.indexProblem = null;
+    const damaged = new Set<IndexName>();
+    for (;;) {
+      let current: IndexName | null = null;
+      try {
+        return this.db
+          .transaction(() =>
+            work((index, run) => {
+              if (damaged.has(index)) return;
+              current = index;
+              run();
+              current = null;
+            })
+          )
+          .immediate();
+      } catch (err) {
+        const problem = this.indexDamage(err);
+        if (!problem || damaged.size === 2) throw err;
+        // FTS5 also writes at the commit. Then the error does not belong to one index.
+        for (const index of current ? [current] : (["vectors", "words"] as const)) damaged.add(index);
+        this.indexProblem = problem.message;
+      }
+    }
   }
 
   private indexText(id: number, title: string, body: string): void {
@@ -111,10 +221,10 @@ export class MemoryStore {
   /**
    * Insert an entry and its embedding atomically; returns the new row id.
    * Without an embedding, only the keyword search finds the entry until
-   * addVector() is called.
+   * addVector() is called. A damaged index does not stop it, see indexProblem.
    */
   insert(entry: Omit<MemoryRow, "id">, embedding: Float32Array | null): number {
-    const tx = this.db.transaction(() => {
+    return this.changeNote((change) => {
       const info = this.db
         .prepare(
           `INSERT INTO memory_entries (kind, title, body, tags, evidence_urls, created_at)
@@ -129,20 +239,21 @@ export class MemoryStore {
           created_at: entry.created_at,
         });
       const id = Number(info.lastInsertRowid);
-      if (embedding) this.indexVector(id, embedding);
-      this.indexText(id, entry.title, entry.body);
+      if (embedding) change("vectors", () => this.indexVector(id, embedding));
+      change("words", () => this.indexText(id, entry.title, entry.body));
       return id;
     });
-    return tx.immediate();
   }
 
   /** Entries that were stored or changed while the model was not ready. */
   entriesWithoutVector(): MemoryRow[] {
-    const rows = this.db
-      .prepare(
-        `SELECT * FROM memory_entries WHERE id NOT IN (SELECT entry_id FROM memory_vec) ORDER BY id`
-      )
-      .all() as RawRow[];
+    const rows = this.useIndex(() =>
+      this.db
+        .prepare(
+          `SELECT * FROM memory_entries WHERE id NOT IN (SELECT entry_id FROM memory_vec) ORDER BY id`
+        )
+        .all()
+    ) as RawRow[];
     return rows.map(hydrate);
   }
 
@@ -152,8 +263,10 @@ export class MemoryStore {
       .transaction(() => {
         const current = this.getById(row.id);
         if (!current || current.title !== row.title || current.body !== row.body) return;
-        const has = this.db.prepare(`SELECT 1 FROM memory_vec WHERE entry_id = ?`).get(row.id);
-        if (!has) this.indexVector(row.id, embedding);
+        this.useIndex(() => {
+          const has = this.db.prepare(`SELECT 1 FROM memory_vec WHERE entry_id = ?`).get(row.id);
+          if (!has) this.indexVector(row.id, embedding);
+        });
       })
       .immediate();
   }
@@ -204,19 +317,18 @@ export class MemoryStore {
     limit: number,
     filter?: EntryFilter
   ): Array<{ row: MemoryRow; distance: number }> {
-    const matches = this.db
-      .prepare(
-        `SELECT entry_id, distance
-           FROM memory_vec
-          WHERE embedding MATCH @embedding
-            AND k = @limit
-            ${isActive(filter) ? `AND entry_id IN (${FILTERED_IDS})` : ""}
-          ORDER BY distance`
-      )
-      .all({ embedding: vecToBlob(embedding), limit, ...filterParams(filter) }) as Array<{
-      entry_id: number;
-      distance: number;
-    }>;
+    const matches = this.useIndex(() =>
+      this.db
+        .prepare(
+          `SELECT entry_id, distance
+             FROM memory_vec
+            WHERE embedding MATCH @embedding
+              AND k = @limit
+              ${isActive(filter) ? `AND entry_id IN (${FILTERED_IDS})` : ""}
+            ORDER BY distance`
+        )
+        .all({ embedding: vecToBlob(embedding), limit, ...filterParams(filter) })
+    ) as Array<{ entry_id: number; distance: number }>;
 
     const results: Array<{ row: MemoryRow; distance: number }> = [];
     for (const m of matches) {
@@ -228,9 +340,11 @@ export class MemoryStore {
 
   /** Cosine distance between a vector and an entry; null if the entry has no vector. */
   distanceTo(embedding: Float32Array, id: number): number | null {
-    const row = this.db
-      .prepare(`SELECT vec_distance_cosine(embedding, ?) AS d FROM memory_vec WHERE entry_id = ?`)
-      .get(vecToBlob(embedding), id) as { d: number } | undefined;
+    const row = this.useIndex(() =>
+      this.db
+        .prepare(`SELECT vec_distance_cosine(embedding, ?) AS d FROM memory_vec WHERE entry_id = ?`)
+        .get(vecToBlob(embedding), id)
+    ) as { d: number } | undefined;
     return row ? row.d : null;
   }
 
@@ -253,17 +367,18 @@ export class MemoryStore {
   }
 
   /**
-   * Update an existing entry's fields. Only provided columns change. When a new
-   * embedding is supplied (because title/body changed), the vector row is replaced;
-   * null removes the old vector, for a text that could not be embedded yet.
-   * Returns the updated row, or null if no entry with that id exists.
+   * Update an existing entry's fields. Only provided columns change. When the title or
+   * body changes, the old vector is removed, and `embedded` is stored if it was made from
+   * exactly the new text. It can be made from another one: a second server can change the
+   * entry while this one computes. Without a vector, see entriesWithoutVector().
+   * Returns the entry before and after, or null if no entry with that id exists.
    */
   update(
     id: number,
     fields: Partial<Pick<MemoryRow, "kind" | "title" | "body" | "tags" | "evidence_urls">>,
-    embedding?: Float32Array | null
-  ): MemoryRow | null {
-    const tx = this.db.transaction(() => {
+    embedded?: { title: string; body: string; vector: Float32Array } | null
+  ): { before: MemoryRow; after: MemoryRow } | null {
+    return this.changeNote((change) => {
       const existing = this.getById(id);
       if (!existing) return null;
 
@@ -295,32 +410,33 @@ export class MemoryStore {
           .run(params);
       }
 
-      if (embedding !== undefined) {
-        this.db.prepare(`DELETE FROM memory_vec WHERE entry_id = ?`).run(id);
-        if (embedding) this.indexVector(id, embedding);
+      // Keep both indexes in sync when searchable text changed.
+      const updated = this.getById(id)!;
+      if (updated.title !== existing.title || updated.body !== existing.body) {
+        change("vectors", () => {
+          this.db.prepare(`DELETE FROM memory_vec WHERE entry_id = ?`).run(id);
+          if (embedded?.title === updated.title && embedded.body === updated.body) {
+            this.indexVector(id, embedded.vector);
+          }
+        });
+        change("words", () => {
+          this.db.prepare(`DELETE FROM memory_fts WHERE rowid = ?`).run(id);
+          this.indexText(id, updated.title, updated.body);
+        });
       }
 
-      // Keep the FTS index in sync when searchable text changed.
-      if (fields.title !== undefined || fields.body !== undefined) {
-        const updated = this.getById(id)!;
-        this.db.prepare(`DELETE FROM memory_fts WHERE rowid = ?`).run(id);
-        this.indexText(id, updated.title, updated.body);
-      }
-
-      return this.getById(id);
+      return { before: existing, after: updated };
     });
-    return tx.immediate();
   }
 
   /** Delete an entry and its vector + FTS rows. Returns true if a row was removed. */
   delete(id: number): boolean {
-    const tx = this.db.transaction(() => {
-      this.db.prepare(`DELETE FROM memory_vec WHERE entry_id = ?`).run(id);
-      this.db.prepare(`DELETE FROM memory_fts WHERE rowid = ?`).run(id);
+    return this.changeNote((change) => {
+      change("vectors", () => this.db.prepare(`DELETE FROM memory_vec WHERE entry_id = ?`).run(id));
+      change("words", () => this.db.prepare(`DELETE FROM memory_fts WHERE rowid = ?`).run(id));
       const info = this.db.prepare(`DELETE FROM memory_entries WHERE id = ?`).run(id);
       return info.changes > 0;
     });
-    return tx.immediate();
   }
 
   /** Keyword search via FTS5. Returns ids ranked best-first (lower bm25 = better). */
@@ -342,7 +458,10 @@ export class MemoryStore {
             LIMIT @limit`
         )
         .all({ match, limit, ...filterParams(filter) }) as Array<{ id: number; rank: number }>;
-    } catch {
+    } catch (err) {
+      if (err instanceof Database.SqliteError && err.code.startsWith("SQLITE_CORRUPT")) {
+        throw this.indexDamage(err);
+      }
       // Malformed FTS expression — degrade gracefully to no keyword hits.
       return [];
     }

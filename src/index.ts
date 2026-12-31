@@ -28,7 +28,7 @@ import { updateTool } from "./tools/update.js";
 import { deleteTool } from "./tools/delete.js";
 import { statsTool } from "./tools/stats.js";
 import { findOldDatabase } from "./paths.js";
-import { runExport, runImport } from "./cli.js";
+import { runExport, runImport, runRebuild } from "./cli.js";
 import type { ToolContext, ToolDef } from "./tools/types.js";
 
 const TOOLS: ToolDef[] = [
@@ -64,7 +64,7 @@ async function main(): Promise<void> {
   const store = new MemoryStore(dbPath);
   const ctx: ToolContext = { store, warning };
 
-  // CLI subcommands (export/import) run instead of the MCP server.
+  // CLI subcommands run instead of the MCP server.
   const sub = process.argv[2];
   if (sub === "export") {
     await runExport(store);
@@ -73,6 +73,12 @@ async function main(): Promise<void> {
   }
   if (sub === "import") {
     await runImport(store);
+    store.close();
+    return;
+  }
+
+  if (sub === "rebuild") {
+    await runRebuild(store);
     store.close();
     return;
   }

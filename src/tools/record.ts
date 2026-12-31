@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { IndexDamaged } from "../db.js";
 import { tryEmbed } from "../embeddings.js";
 import { STRUCTURED_IGNORED, bodyFromStructured, hasFields } from "./structured.js";
 import { isoDate, ok, type ToolDef } from "./types.js";
@@ -97,10 +98,17 @@ export const recordTool: ToolDef = {
     const { vector } = await tryEmbed(`${title}\n\n${body}`);
 
     let similar: Array<{ id: number; kind: string; title: string; created: string | null; distance: number }> = [];
+    let problem: string | null = null;
     if (vector) {
-      await addMissingVectors(store);
-      similar = store
-        .knn(vector, MAX_SIMILAR)
+      problem = await addMissingVectors(store);
+      let hits: ReturnType<typeof store.knn> = [];
+      try {
+        hits = store.knn(vector, MAX_SIMILAR);
+      } catch (err) {
+        if (!(err instanceof IndexDamaged)) throw err;
+        problem = err.message; // the note is worth more than the search for similar ones
+      }
+      similar = hits
         .filter((hit) => hit.distance <= SIMILAR_DISTANCE)
         .map(({ row, distance }) => ({
           id: row.id,
@@ -114,7 +122,9 @@ export const recordTool: ToolDef = {
 
     const created_at = Math.floor(Date.now() / 1000);
     const id = store.insert({ kind, title, body, tags, evidence_urls, created_at }, vector);
-    if (!vector) vectorsMissing(store);
+    problem = store.indexProblem ?? problem;
+    if (!vector || problem) vectorsMissing(store);
+    const note = problem ? `Stored. ${problem}` : vector ? null : PENDING_NOTE;
 
     return ok({
       recorded: true,
@@ -124,7 +134,7 @@ export const recordTool: ToolDef = {
       tags,
       evidence_urls,
       created_at,
-      ...(vector ? {} : { note: PENDING_NOTE }),
+      ...(note ? { note } : {}),
       ...(ignored ? { warning: STRUCTURED_IGNORED } : {}),
       ...(similar.length > 0
         ? {
