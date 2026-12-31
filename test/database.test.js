@@ -341,6 +341,23 @@ for (const [table, matched] of [
   });
 }
 
+test("search says so when the keyword index cannot be opened", async () => {
+  const path = join(dir, "memory.db");
+  cli("import", JSON.stringify({ kind: "tip", title: "a", body: "one" }));
+  const db = new Database(path);
+  db.unsafeMode(true);
+  db.exec("DELETE FROM memory_fts_config"); // SQLite reports this one as SQLITE_ERROR, not as SQLITE_CORRUPT
+  db.close();
+  const server = await serve();
+  try {
+    const found = await server.call("search", { query: "one" });
+    assert.equal(found.results[0].matched, "semantic");
+    assert.match(found.note, /search index in .*memory\.db is damaged.*rebuild/);
+  } finally {
+    await server.close();
+  }
+});
+
 test("rebuild changes nothing when the notes themselves are damaged", async () => {
   const path = join(dir, "memory.db");
   cli("import", JSON.stringify({ kind: "tip", title: "a", body: "one" }));

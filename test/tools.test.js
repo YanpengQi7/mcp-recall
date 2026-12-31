@@ -70,6 +70,20 @@ test("a filter that matches more than k entries returns k, best first", async ()
   assert.match(found.results[0].snippet, /case7/);
 });
 
+test("a filter does not make the keyword search of a large store slow", () => {
+  store.db.transaction(() => {
+    for (let i = 0; i < 4000; i++) {
+      store.insert({ kind: "incident", title: "database timeout", body: `case ${i}`, tags: [], evidence_urls: [], created_at: i }, null);
+    }
+  })();
+  const times = [1, 2, 3].map(() => {
+    const start = performance.now();
+    assert.equal(store.ftsSearch("database timeout case", 30, { kind: "incident" }).length, 30);
+    return performance.now() - start;
+  });
+  assert.ok(Math.min(...times) < 150, `${times} ms`);
+});
+
 test("empty filters do not filter", async () => {
   await insertCrowd();
   const found = await call(searchTool, { query: "queue", k: 50, kind_filter: "", tags_filter: [] });

@@ -465,24 +465,19 @@ export class MemoryStore {
   ): Array<{ id: number; rank: number }> {
     const match = buildFtsQuery(query);
     if (!match) return [];
-    try {
-      return this.db
+    // The "+" keeps SQLite from running the whole keyword search once for each id of the filter.
+    return this.useIndex(() =>
+      this.db
         .prepare(
           `SELECT rowid AS id, bm25(memory_fts) AS rank
              FROM memory_fts
             WHERE memory_fts MATCH @match
-              ${isActive(filter) ? `AND rowid IN (${FILTERED_IDS})` : ""}
+              ${isActive(filter) ? `AND +rowid IN (${FILTERED_IDS})` : ""}
             ORDER BY rank
             LIMIT @limit`
         )
-        .all({ match, limit, ...filterParams(filter) }) as Array<{ id: number; rank: number }>;
-    } catch (err) {
-      if (err instanceof Database.SqliteError && err.code.startsWith("SQLITE_CORRUPT")) {
-        throw this.indexDamage(err);
-      }
-      // Malformed FTS expression — degrade gracefully to no keyword hits.
-      return [];
-    }
+        .all({ match, limit, ...filterParams(filter) })
+    ) as Array<{ id: number; rank: number }>;
   }
 
   stats(): {
