@@ -5,7 +5,9 @@ import { EMBEDDING_DIM, ModelNotReady, setEmbedder } from "../dist/embeddings.js
 import { getTool } from "../dist/tools/get.js";
 import { linkEvidenceTool } from "../dist/tools/link_evidence.js";
 import { recordTool } from "../dist/tools/record.js";
+import { recentTool } from "../dist/tools/recent.js";
 import { searchTool } from "../dist/tools/search.js";
+import { statsTool } from "../dist/tools/stats.js";
 import { updateTool } from "../dist/tools/update.js";
 import { fakeEmbed } from "./fake-embedder.js";
 
@@ -278,4 +280,16 @@ test("link_evidence adds a URL once", async () => {
     "https://example.com/2",
   ]);
   await assert.rejects(call(linkEvidenceTool, { entry_id: 999, url: "x" }), /No memory entry with id 999/);
+});
+
+test("an entry with a broken date does not break the tools", async () => {
+  // Older versions imported any created_at.
+  const text = await insert({ title: "disk full", created_at: "2026-01-01" });
+  const millis = await insert({ title: "disk slow", created_at: 1767225600000 });
+  for (const [tool, args] of [[searchTool, { query: "disk" }], [recentTool, {}]]) {
+    const { results } = await call(tool, args);
+    assert.deepEqual(results.map((r) => [r.id, r.created]).sort(), [[text, null], [millis, null]]);
+  }
+  assert.equal((await call(getTool, { id: text })).created, null);
+  assert.equal((await call(statsTool, {})).latest_iso, null);
 });

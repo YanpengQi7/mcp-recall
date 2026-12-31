@@ -95,7 +95,7 @@ export const recordTool: ToolDef = {
 
     const { vector } = await tryEmbed(`${title}\n\n${body}`);
 
-    let similar: Array<{ id: number; kind: string; title: string; created: string; distance: number }> = [];
+    let similar: Array<{ id: number; kind: string; title: string; created: string | null; distance: number }> = [];
     if (vector) {
       await addMissingVectors(store);
       similar = store
