@@ -8,7 +8,22 @@ export function humanize(key: string): string {
 
 export function bodyFromStructured(structured: Record<string, unknown>): string {
   return Object.entries(structured)
-    .filter(([, v]) => v !== undefined && v !== null && String(v).trim() !== "")
-    .map(([k, v]) => `## ${humanize(k)}\n${String(v).trim()}`)
+    .map(([k, v]) => [k, valueText(v)])
+    .filter(([, text]) => text !== "")
+    .map(([k, text]) => `## ${humanize(k)}\n${text}`)
     .join("\n\n");
+}
+
+/** Lists and objects become markdown lists. String() would store "[object Object]". */
+function valueText(value: unknown): string {
+  if (value === undefined || value === null) return "";
+  if (typeof value !== "object") return String(value).trim();
+  const items = Array.isArray(value)
+    ? value.map(inlineText)
+    : Object.entries(value).map(([k, v]) => `${k}: ${inlineText(v)}`);
+  return items.map((item) => `- ${item}`).join("\n");
+}
+
+function inlineText(value: unknown): string {
+  return typeof value === "string" ? value.trim() : JSON.stringify(value);
 }

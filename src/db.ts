@@ -233,10 +233,22 @@ export class MemoryStore {
     return row ? row.d : null;
   }
 
-  updateEvidenceUrls(id: number, urls: string[]): void {
-    this.db
-      .prepare(`UPDATE memory_entries SET evidence_urls = ? WHERE id = ?`)
-      .run(JSON.stringify(urls), id);
+  /**
+   * Attach a URL, unless the entry has it already. Returns null if there is no such entry.
+   * Reads and writes in one transaction: another server can add a URL at the same time.
+   */
+  addEvidenceUrl(id: number, url: string): { urls: string[]; added: boolean } | null {
+    const tx = this.db.transaction(() => {
+      const row = this.getById(id);
+      if (!row) return null;
+      if (row.evidence_urls.includes(url)) return { urls: row.evidence_urls, added: false };
+      const urls = [...row.evidence_urls, url];
+      this.db
+        .prepare(`UPDATE memory_entries SET evidence_urls = ? WHERE id = ?`)
+        .run(JSON.stringify(urls), id);
+      return { urls, added: true };
+    });
+    return tx.immediate();
   }
 
   /**
