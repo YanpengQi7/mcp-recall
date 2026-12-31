@@ -6,6 +6,13 @@ export function humanize(key: string): string {
   return s.charAt(0).toUpperCase() + s.slice(1);
 }
 
+export const STRUCTURED_IGNORED =
+  "`structured` was not stored, because `body` was given and is the whole text of the entry. If `structured` holds something that `body` lacks, call `update` with a `body` that has both.";
+
+export function hasFields(structured: unknown): structured is Record<string, unknown> {
+  return Boolean(structured) && Object.keys(structured as object).length > 0;
+}
+
 export function bodyFromStructured(structured: Record<string, unknown>): string {
   return Object.entries(structured)
     .map(([k, v]) => [k, valueText(v)])

@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { tryEmbed } from "../embeddings.js";
-import { bodyFromStructured } from "./structured.js";
+import { STRUCTURED_IGNORED, bodyFromStructured, hasFields } from "./structured.js";
 import { PENDING_NOTE, vectorsMissing } from "./vectors.js";
 import { ok, type ToolDef } from "./types.js";
 
@@ -45,7 +45,7 @@ export const updateTool: ToolDef = {
     if (args.evidence_urls !== undefined) fields.evidence_urls = args.evidence_urls;
 
     let newBody: string | undefined = args.body;
-    if (newBody === undefined && args.structured && Object.keys(args.structured).length > 0) {
+    if (newBody === undefined && hasFields(args.structured)) {
       newBody = bodyFromStructured(args.structured);
     }
     if (newBody !== undefined) {
@@ -79,6 +79,7 @@ export const updateTool: ToolDef = {
       updated: true,
       reembedded: Boolean(embedding),
       ...(embedding === null ? { note: PENDING_NOTE } : {}),
+      ...(args.body !== undefined && hasFields(args.structured) ? { warning: STRUCTURED_IGNORED } : {}),
       entry: updated,
       previous,
     });

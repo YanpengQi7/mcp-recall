@@ -270,6 +270,17 @@ test("update returns the old values of the fields it changed", async () => {
   assert.deepEqual(updated.previous, { body: "## Symptom\nWrites failed." });
 });
 
+test("record and update say that `structured` is not stored next to `body`", async () => {
+  const structured = { fix: "Drop the slot." };
+  const saved = await call(recordTool, { kind: "incident", title: "Disk full", body: "Writes failed.", structured });
+  assert.equal(saved.recorded, true);
+  assert.match(saved.warning, /`structured` was not stored/);
+  assert.equal((await call(getTool, { id: saved.id })).body, "Writes failed.");
+  assert.match((await call(updateTool, { id: saved.id, body: "New.", structured })).warning, /`structured` was not stored/);
+  assert.equal((await call(updateTool, { id: saved.id, structured })).warning, undefined);
+  assert.equal((await call(recordTool, { kind: "tip", title: "x", body: "y", structured: {} })).warning, undefined);
+});
+
 test("link_evidence adds a URL once", async () => {
   const id = await insert({ title: "Disk full" });
   const link = (url) => call(linkEvidenceTool, { entry_id: id, url });

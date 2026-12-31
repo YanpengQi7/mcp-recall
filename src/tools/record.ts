@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { tryEmbed } from "../embeddings.js";
-import { bodyFromStructured } from "./structured.js";
+import { STRUCTURED_IGNORED, bodyFromStructured, hasFields } from "./structured.js";
 import { isoDate, ok, type ToolDef } from "./types.js";
 import { PENDING_NOTE, addMissingVectors, vectorsMissing } from "./vectors.js";
 
@@ -40,7 +40,7 @@ export const recordTool: ToolDef = {
       .string()
       .optional()
       .describe(
-        "Markdown body. Optional only if `structured` is provided, in which case the body is generated from it."
+        "Markdown body. Optional only if `structured` is provided, in which case the body is generated from it. If both are given, only `body` is stored."
       ),
     tags: z
       .array(z.string())
@@ -72,7 +72,8 @@ export const recordTool: ToolDef = {
     const force: boolean = args.force ?? false;
 
     let body: string = args.body ?? "";
-    if (!body && structured && Object.keys(structured).length > 0) {
+    const ignored = body !== "" && hasFields(structured);
+    if (!body && hasFields(structured)) {
       body = bodyFromStructured(structured);
     }
     if (!body.trim()) {
@@ -124,6 +125,7 @@ export const recordTool: ToolDef = {
       evidence_urls,
       created_at,
       ...(vector ? {} : { note: PENDING_NOTE }),
+      ...(ignored ? { warning: STRUCTURED_IGNORED } : {}),
       ...(similar.length > 0
         ? {
             similar_entries: similar,
