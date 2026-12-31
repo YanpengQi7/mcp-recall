@@ -27,6 +27,7 @@ import { linkEvidenceTool } from "./tools/link_evidence.js";
 import { updateTool } from "./tools/update.js";
 import { deleteTool } from "./tools/delete.js";
 import { statsTool } from "./tools/stats.js";
+import { findOldDatabase } from "./paths.js";
 import { runExport, runImport } from "./cli.js";
 import type { ToolContext, ToolDef } from "./tools/types.js";
 
@@ -58,8 +59,10 @@ async function main(): Promise<void> {
   const dbPath = defaultDbPath();
   // Before the file is opened, so that an error about it comes with its path.
   console.error(`[mcp-recall] using database at ${dbPath}`);
+  const warning = findOldDatabase(process.env.RECALL_DB_PATH, dbPath);
+  if (warning) console.error(`[mcp-recall] ${warning}`);
   const store = new MemoryStore(dbPath);
-  const ctx: ToolContext = { store };
+  const ctx: ToolContext = { store, warning };
 
   // CLI subcommands (export/import) run instead of the MCP server.
   const sub = process.argv[2];

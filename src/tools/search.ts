@@ -26,7 +26,7 @@ export const searchTool: ToolDef = {
       .optional()
       .describe("Only return entries that contain ALL of these tags."),
   },
-  async handler(args, { store }) {
+  async handler(args, { store, warning }) {
     const query: string = args.query;
     const k: number = args.k ?? 5;
     const filter: EntryFilter = { kind: args.kind_filter, tags: args.tags_filter };
@@ -75,6 +75,7 @@ export const searchTool: ToolDef = {
     return ok({
       query,
       ...(embedded.vector ? {} : { note: `Keyword search only. ${embedded.reason}` }),
+      ...(warning ? { warning } : {}),
       count: results.length,
       results,
     });

@@ -455,7 +455,8 @@ function hydrate(row: RawRow): MemoryRow {
 function safeJsonArray(s: string): string[] {
   try {
     const v = JSON.parse(s);
-    return Array.isArray(v) ? v.map(String) : [];
+    // Older versions imported a single text as it was. An update must not drop it.
+    return Array.isArray(v) ? v.map(String) : typeof v === "string" ? [v] : [];
   } catch {
     return [];
   }

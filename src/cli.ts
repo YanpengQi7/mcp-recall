@@ -67,6 +67,13 @@ export async function runImport(store: MemoryStore): Promise<void> {
         return false;
       }
     );
+    let created_at: number | string = Math.floor(Date.now() / 1000);
+    if (entry.created_at != null) {
+      const seconds = toSeconds(entry.created_at);
+      // Older versions stored any date, and a backup of them must come back complete.
+      if (seconds === null) console.error(`[import] kept a date that cannot be read: ${trimmed.slice(0, 80)}`);
+      created_at = seconds ?? entry.created_at;
+    }
     const embedding = (await model) ? await embed(`${entry.title}\n\n${entry.body}`) : null;
     if (!embedding) withoutVector++;
     store.insert(
@@ -74,9 +81,9 @@ export async function runImport(store: MemoryStore): Promise<void> {
         kind: entry.kind,
         title: entry.title,
         body: entry.body,
-        tags: entry.tags ?? [],
-        evidence_urls: entry.evidence_urls ?? [],
-        created_at: toSeconds(entry.created_at) ?? Math.floor(Date.now() / 1000),
+        tags: (entry.tags ?? []).map(String),
+        evidence_urls: (entry.evidence_urls ?? []).map(String),
+        created_at: created_at as number,
       },
       embedding
     );
@@ -98,15 +105,16 @@ function findProblem(row: unknown): string | null {
   const { kind, title, body, tags, evidence_urls, created_at } = row as Record<string, unknown>;
   const isText = (v: unknown) => typeof v === "string" && v !== "";
   if (!isText(kind) || !isText(title) || !isText(body)) return "kind, title and body must be text";
-  const isList = (v: unknown) => v == null || (Array.isArray(v) && v.every((x) => typeof x === "string"));
+  const isScalar = (v: unknown) => typeof v === "string" || typeof v === "number";
+  const isList = (v: unknown) => v == null || (Array.isArray(v) && v.every(isScalar));
   if (!isList(tags) || !isList(evidence_urls)) return "tags and evidence_urls must be lists of text";
-  if (created_at != null && toSeconds(created_at) === null) return "created_at is not a date";
+  if (created_at != null && !isScalar(created_at)) return "created_at is not a date";
   return null;
 }
 
 /** Unix seconds from seconds, milliseconds or a text such as "2026-01-01"; null if it is no date. */
 function toSeconds(value: unknown): number | null {
-  if (typeof value === "string") value = Date.parse(value) / 1000;
+  if (typeof value === "string") value = /^\d{9,}$/.test(value) ? Number(value) : Date.parse(value) / 1000;
   if (typeof value !== "number") return null;
   const seconds = [value, value / 1000].map(Math.floor).find((n) => isoDate(n) !== null);
   return seconds ?? null;

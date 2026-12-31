@@ -4,6 +4,8 @@ import type { MemoryStore } from "../db.js";
 
 export interface ToolContext {
   store: MemoryStore;
+  /** Tells where an older version may have left notes. Shown by the tools that list notes. */
+  warning?: string;
 }
 
 export interface ToolResult {

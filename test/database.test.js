@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import Database from "better-sqlite3";
 import * as sqliteVec from "sqlite-vec";
 import { MemoryStore } from "../dist/db.js";
@@ -104,14 +106,14 @@ test("import skips bad lines and stores the good ones", () => {
     null,
     { ...good, body: { text: "one" } },
     { ...good, tags: "x" },
-    { ...good, created_at: "yesterday" },
+    { ...good, created_at: { year: 2026 } },
     good,
   ].map((row) => JSON.stringify(row) + "\n");
   assert.match(cli("import", lines.join("")).stderr, /imported 1 entry, already stored 0, skipped 4/);
 });
 
 test("import reads a date as text, in seconds or in milliseconds", () => {
-  const dates = ["2026-01-01", "2026-01-01T00:00:00Z", 1767225600, 1767225600000];
+  const dates = ["2026-01-01", "2026-01-01T00:00:00Z", "1767225600", 1767225600, 1767225600000];
   const lines = dates.map((created_at, i) => JSON.stringify({ kind: "tip", title: `t${i}`, body: "x", created_at }) + "\n");
   cli("import", lines.join(""));
   const exported = cli("export").stdout.trim().split("\n").map((line) => JSON.parse(line).created_at);
@@ -159,4 +161,78 @@ test("two servers that link evidence at the same time lose no URL", async () => 
   assert.deepEqual(read(id).evidence_urls, ["https://example.com/mine"]);
   other.close();
   store.close();
+});
+
+test("notes with odd values from an older version survive export and import", () => {
+  const store = new MemoryStore(join(dir, "memory.db"));
+  const dates = [-86400, 1767225600000000, "yesterday"];
+  for (const [i, created_at] of dates.entries()) {
+    store.insert({ kind: "tip", title: `t${i}`, body: "x", tags: [], evidence_urls: [], created_at }, null);
+  }
+  store.db.prepare(`UPDATE memory_entries SET evidence_urls = '"https://example.com/1"'`).run();
+  store.addEvidenceUrl(1, "https://example.com/2");
+  store.close();
+
+  const exported = cli("export").stdout;
+  const env = { RECALL_DB_PATH: join(dir, "copy.db") };
+  assert.match(cli("import", exported, { env }).stderr, /imported 3 entries, already stored 0, skipped 0/);
+  assert.equal(cli("export", "", { env }).stdout, exported);
+  const rows = exported.trim().split("\n").map((line) => JSON.parse(line));
+  assert.deepEqual(rows.map((row) => row.created_at), dates);
+  assert.deepEqual(rows[0].evidence_urls, ["https://example.com/1", "https://example.com/2"]);
+  assert.match(cli("import", '{"kind":"tip","title":"a","body":"b","tags":[2026]}', { env }).stderr, /imported 1 entry/);
+});
+
+/** Starts a real server on memory.db in `dir`. */
+async function serve({ env = {}, cwd } = {}) {
+  const client = new Client({ name: "test", version: "0" });
+  await client.connect(
+    new StdioClientTransport({
+      command: process.execPath,
+      args: [
+        "--import",
+        new URL("./fake-embedder.js", import.meta.url).href,
+        fileURLToPath(new URL("../dist/index.js", import.meta.url)),
+      ],
+      cwd,
+      env: { RECALL_DB_PATH: join(dir, "memory.db"), ...env },
+      stderr: "ignore",
+    })
+  );
+  return {
+    call: async (name, args = {}) =>
+      JSON.parse((await client.callTool({ name, arguments: args })).content[0].text),
+    close: () => client.close(),
+  };
+}
+
+test("the server names a database that an older version left in a folder named ~", async () => {
+  const home = join(dir, "home");
+  const project = join(dir, "project");
+  const old = join(project, "~", "notes", "memory.db");
+  mkdirSync(join(project, "~", "notes"), { recursive: true });
+  writeFileSync(old, "not opened");
+  const env = { RECALL_DB_PATH: "~/notes/memory.db", HOME: home, USERPROFILE: home };
+  const warnings = async () => {
+    const server = await serve({ env, cwd: project });
+    try {
+      const found = [];
+      for (const [name, args] of [["search", { query: "x" }], ["recent"], ["stats"]]) {
+        found.push((await server.call(name, args)).warning);
+      }
+      return found;
+    } finally {
+      await server.close();
+    }
+  };
+  for (const warning of await warnings()) assert.ok(warning?.includes(join("project", "~", "notes", "memory.db")), warning);
+  assert.equal(readFileSync(old, "utf8"), "not opened");
+
+  renameSync(old, `${old}.moved`);
+  assert.deepEqual(await warnings(), [undefined, undefined, undefined]);
+
+  // Some users may have made a link named ~ to the home folder. Then it is one file.
+  rmSync(join(project, "~"), { recursive: true });
+  symlinkSync(home, join(project, "~"), "junction");
+  assert.deepEqual(await warnings(), [undefined, undefined, undefined]);
 });

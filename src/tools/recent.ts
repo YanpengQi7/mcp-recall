@@ -10,11 +10,12 @@ export const recentTool: ToolDef = {
     k: z.number().int().positive().max(100).optional().describe("How many to return (default 10)."),
     kind_filter: z.string().optional().describe("Only return entries with this exact kind."),
   },
-  async handler(args, { store }) {
+  async handler(args, { store, warning }) {
     const k: number = args.k ?? 10;
     const kindFilter: string | undefined = args.kind_filter;
     const rows = store.recent(k, kindFilter);
     return ok({
+      ...(warning ? { warning } : {}),
       count: rows.length,
       results: rows.map((r) => ({
         id: r.id,

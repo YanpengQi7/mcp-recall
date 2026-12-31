@@ -146,7 +146,12 @@ All are environment variables. Pass them with `claude mcp add --scope user recal
 
 Close all Claude Code sessions, then run `git pull`, `npm install --ignore-scripts` and `npm run build`. Existing databases keep working: the first start rebuilds the keyword index, and your entries and vectors stay as they are.
 
-If you had set `RECALL_DB_PATH` to a path that starts with `~/`, older versions could create a folder with the name `~` in each project and put the database there. Now `~` is your home folder. If notes are missing, look for such a folder, and move them with `export` and `import`.
+If you had set `RECALL_DB_PATH` to a path that starts with `~/`, older versions could create a folder with the name `~` in each project and put the database there. Now `~` is your home folder. If the project has such a file, `search`, `recent` and `stats` say where it is; it is never changed. To move the notes, run this in the project folder (here for the setting `~/notes/memory.db`), and then rename the old file:
+
+```bash
+RECALL_DB_PATH="$PWD/~/notes/memory.db" node /path/to/mcp-recall/dist/index.js export > old-notes.jsonl
+RECALL_DB_PATH="$HOME/notes/memory.db" node /path/to/mcp-recall/dist/index.js import < old-notes.jsonl
+```
 
 If your database is from before the change to `@huggingface/transformers` (December 2026), its vectors differ a little from new ones (cosine similarity 0.988 or more in a test with 58 texts). To recompute them, export the database and import it into a new file.
 
@@ -157,7 +162,7 @@ node dist/index.js export > memories.jsonl     # one JSON object per line, witho
 node dist/index.js import < memories.jsonl     # adds to the store
 ```
 
-Import skips entries that are already stored with the same kind, title and text, so you can import the same file again. A line that is not a valid entry is skipped and named. Import also works when the model cannot be loaded: the vectors are added later. If you changed an entry on one machine, import adds the changed version as a new entry. Both commands use `RECALL_DB_PATH`.
+Import skips entries that are already stored with the same kind, title and text, so you can import the same file again. A line that is not a valid entry is skipped and named. A date that cannot be read is kept as it is. Import also works when the model cannot be loaded: the vectors are added later. If you changed an entry on one machine, import adds the changed version as a new entry. Both commands use `RECALL_DB_PATH`.
 
 You can also copy `memory.db`, but close Claude Code first. While a server is running, new entries can be in `memory.db-wal`, and the copy can be incomplete.
 
