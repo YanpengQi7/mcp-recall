@@ -11,6 +11,7 @@
  * The download can fail, or hang without an error. No tool call may hang with
  * it: `tryEmbed` gives up after a limit, and the tools go on without a vector.
  */
+import { join } from "node:path";
 import { env, pipeline, type FeatureExtractionPipeline } from "@huggingface/transformers";
 import { expandHome } from "./paths.js";
 
@@ -49,18 +50,22 @@ export function setEmbedder(embedder: Embedder): void {
 
 let extractorPromise: Promise<FeatureExtractionPipeline> | null = null;
 let loadStartedAt = 0;
+/** Requests of the current load. None means that every file came from the cache. */
+let requests = 0;
 let lastFailure: { at: number; message: string } | null = null;
 
 function getExtractor(): Promise<FeatureExtractionPipeline> {
   if (!extractorPromise) {
     loadStartedAt = Date.now();
+    requests = 0;
     extractorPromise = pipeline("feature-extraction", MODEL_ID, {
       dtype: "q8", // the same model_quantized.onnx file that @xenova/transformers used
     });
     extractorPromise.catch((err) => {
       // Forget the failed load, so that a later call can try again.
       extractorPromise = null;
-      lastFailure = { at: Date.now(), message: errorText(err) };
+      const message = errorText(err);
+      lastFailure = { at: Date.now(), message: requests > 0 ? message : `${message}. ${damagedCacheHint()}` };
     });
   }
   return extractorPromise;
@@ -107,7 +112,7 @@ async function extractorInTime(): Promise<FeatureExtractionPipeline> {
     return await Promise.race([loading, limit]);
   } catch (err) {
     if (err instanceof ModelNotReady) throw err;
-    throw new ModelNotReady(`The embedding model could not be loaded: ${errorText(err)}`);
+    throw new ModelNotReady(`The embedding model could not be loaded: ${lastFailure?.message ?? errorText(err)}`);
   } finally {
     clearTimeout(timer);
   }
@@ -119,8 +124,18 @@ async function run(extractor: FeatureExtractionPipeline, text: string): Promise<
   return Float32Array.from(output.data as Float32Array);
 }
 
-/** fetch() that fails when the server sends nothing for STALL_MS, before or during the body. */
+function damagedCacheHint(): string {
+  const folder = join(env.cacheDir ?? "", MODEL_ID);
+  return `The stored model files may be damaged. Delete the folder ${folder} to download them again`;
+}
+
+/**
+ * fetch() that fails when the server sends nothing for STALL_MS, before or during the body.
+ * It also fails for a web page: the sign-in page of a network answers every address with
+ * status 200, and transformers.js would keep that page in the cache as a model file.
+ */
 async function fetchWithStallLimit(input: string | URL, init?: RequestInit): Promise<Response> {
+  requests++;
   const controller = new AbortController();
   let timer: NodeJS.Timeout | undefined;
   const restart = () => {
@@ -134,6 +149,10 @@ async function fetchWithStallLimit(input: string | URL, init?: RequestInit): Pro
   restart();
   try {
     const response = await fetch(input, { ...init, signal: controller.signal });
+    if (response.ok && response.headers.get("content-type")?.startsWith("text/html")) {
+      await response.body?.cancel();
+      throw new Error(`${new URL(input).host} sent a web page instead of a model file`);
+    }
     if (!response.body) {
       clearTimeout(timer);
       return response;

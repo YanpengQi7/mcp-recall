@@ -118,6 +118,8 @@ search(query) ──► vector search (cosine similarity)  ┐
 | 12 exact terms such as `JWKS`, note is 12 months old | 0 | 12 |
 | 8 Chinese queries, note is new | 7 | 8 |
 
+The numbers can differ a little between machines: on a Linux x64 CI runner, the first row of "Now" was 22 instead of 23, and the second too. All other rows were the same.
+
 What it still does badly:
 
 - When a new note replaced an old one, the new one was first in 3 of 6 cases. Before, it was 6 of 6, but then the old note was often missing. Now both are in the top 5 in 6 of 6 cases, with their dates.
@@ -126,7 +128,7 @@ What it still does badly:
 
 ### When the model cannot be downloaded
 
-A blocked network often does not refuse a connection; it just never answers. So no tool call waits for the download longer than 20 seconds after its start. Until the model is there, `search` uses keywords only and says so, and `record` stores the entry without a vector. The missing vectors are added when the model has loaded. A download that receives nothing for 30 seconds is given up, and a call after one minute tries again.
+A blocked network often does not refuse a connection; it just never answers. So no tool call waits for the download longer than 20 seconds after its start. Until the model is there, `search` uses keywords only and says so, and `record` stores the entry without a vector. The missing vectors are added when the model has loaded. A download that receives nothing for 30 seconds is given up, and a call after one minute tries again. The sign-in page of a hotel or company network is not stored as a model file. If the stored files are damaged, `search` names the folder to delete.
 
 ## Settings
 
